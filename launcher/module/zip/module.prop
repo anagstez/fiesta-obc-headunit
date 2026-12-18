@@ -1,0 +1,6 @@
+id=btsink
+name=Bluetooth car receiver
+version=1.3
+versionCode=4
+author=local
+description=Enables A2DP sink, AVRCP controller and PBAP client (call voice stays on the phone)

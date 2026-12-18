@@ -1,0 +1,14 @@
+# build output
+player/out/
+player/classes.dex
+player/*.apk
+player/assets/
+module/key/
+module/*.zip
+module/zip/system/
+# big data and local toolchain
+tools/
+map/ukraine.pmtiles
+map/dl/
+*.pmtiles
+.DS_Store

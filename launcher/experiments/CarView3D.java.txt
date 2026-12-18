@@ -1,0 +1,602 @@
+package local.moto.player;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.os.SystemClock;
+import android.view.View;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+
+/**
+ * A small software 3D renderer (no OpenGL): a low-poly hatchback built from lofted sections, lit by one light,
+ * drawn back-to-front. Doors and the tailgate swing open, and the camera drifts toward whichever side is open.
+ * World axes: x = right, y = forward (nose), z = up, metres.
+ */
+final class CarView extends View {
+    private static final float D = 9f;                                   // camera distance
+    private static final int PAINT = 0, GLASS = 1, TIRE = 2, RIM = 3, EMIT = 4, DARK = 5, BEAM = 6, HUB = 7;
+    private static final int T_NONE = 0, T_HEAD = 1, T_TAIL = 2, T_PLATE = 3, T_DRL = 4, T_DOOR = 5;
+    private static final float LX, LY, LZ;
+    static {
+        float x = -.40f, y = -.30f, z = .86f, n = (float) Math.sqrt(x * x + y * y + z * z);
+        LX = x / n; LY = y / n; LZ = z / n;
+    }
+    private static final int PAINT_COL = 0xFF1C2028;
+
+    private static final class Face {
+        float[] p;
+        float nx, ny, nz, bias;
+        int kind, tag, color;
+        boolean cull = true, smooth, hatch;
+        int grp;                         // 1 = body, 2 = cabin, 3 = attachments: convex groups share one sort depth
+        float[] vn;
+    }
+
+    private static final class Item { Face f; float key; float[] sx, sy; }
+
+    private final CarData car;
+    private final float d;
+    private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG), ln = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path path = new Path();
+    private final List<Face> fixed = new ArrayList<>();
+    private final List<Item> items = new ArrayList<>();
+    private final float[] amt = new float[5];          // FL, FR, RL, RR, tailgate
+    private float yaw = 163f, elev = 42f;
+    private float f, ox, oy;                           // focal length and screen origin of the current frame
+    private float[] tmpX = new float[16], tmpY = new float[16], tmpZ = new float[16];
+
+    CarView(Context c, CarData car) {
+        super(c);
+        this.car = car;
+        d = c.getResources().getDisplayMetrics().density;
+        ln.setStyle(Paint.Style.STROKE);
+        ln.setStrokeJoin(Paint.Join.ROUND);
+        ln.setStrokeCap(Paint.Cap.ROUND);
+        build();
+    }
+
+    // ------------------------------------------------------------------ mesh
+
+    private static Face mk(int kind, int color, float bias, float[] center, float... pts) {
+        Face fc = new Face();
+        fc.kind = kind; fc.color = color; fc.bias = bias; fc.p = pts;
+        int n = pts.length / 3;
+        float nx = 0, ny = 0, nz = 0, cx = 0, cy = 0, cz = 0;
+        for (int i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            float x0 = pts[i * 3], y0 = pts[i * 3 + 1], z0 = pts[i * 3 + 2], x1 = pts[j * 3], y1 = pts[j * 3 + 1], z1 = pts[j * 3 + 2];
+            nx += (y0 - y1) * (z0 + z1); ny += (z0 - z1) * (x0 + x1); nz += (x0 - x1) * (y0 + y1);
+            cx += x0; cy += y0; cz += z0;
+        }
+        float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+        if (len < 1e-6f) len = 1;
+        nx /= len; ny /= len; nz /= len;
+        if (center != null && nx * (cx / n - center[0]) + ny * (cy / n - center[1]) + nz * (cz / n - center[2]) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        fc.nx = nx; fc.ny = ny; fc.nz = nz;
+        return fc;
+    }
+
+    private static float[] v(float x, float y, float z) { return new float[]{x, y, z}; }
+
+    private static float[] cat(float[]... a) {
+        int n = 0;
+        for (float[] x : a) n += x.length;
+        float[] r = new float[n];
+        int k = 0;
+        for (float[] x : a) { System.arraycopy(x, 0, r, k, x.length); k += x.length; }
+        return r;
+    }
+
+    private float[][] cs, secs;
+
+    private float bodyTop(float y) {
+        for (int i = 0; i + 1 < secs.length; i++) {
+            if (y >= secs[i][0] && y <= secs[i + 1][0]) {
+                float u = (y - secs[i][0]) / (secs[i + 1][0] - secs[i][0]);
+                return secs[i][3] + (secs[i + 1][3] - secs[i][3]) * u;
+            }
+        }
+        return .9f;
+    }
+
+    private void box(float x0, float x1, float y0, float y1, float z0, float z1, int kind, int color, float bias) {
+        float[] c = v((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+        fixed.add(mk(kind, color, bias, c, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1));      // top
+        fixed.add(mk(kind, color, bias, c, x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1));      // +x
+        fixed.add(mk(kind, color, bias, c, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0));      // -x
+        fixed.add(mk(kind, color, bias, c, x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1));      // +y
+        fixed.add(mk(kind, color, bias, c, x0, y0, z0, x0, y0, z1, x1, y0, z1, x1, y0, z0));      // -y
+    }
+
+    private float[] cabinPt(int i, int sg, float t, float u) {
+        float[] a = new float[3], b = new float[3];
+        for (int k = 0; k < 2; k++) {
+            float[] o = k == 0 ? a : b;
+            float[] st = cs[i + k];
+            o[0] = sg * (st[1] + (st[2] - st[1]) * t); o[1] = st[0]; o[2] = st[3] + (st[4] - st[3]) * t;
+        }
+        return new float[]{a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u};
+    }
+
+    private Face side(int i, int sg, float t0, float t1, float u0, float u1, int kind) {
+        float[] ctr = v(0, (cs[i][0] + cs[i + 1][0]) / 2, 1.0f);
+        return mk(kind, PAINT_COL, 0, ctr, cat(cabinPt(i, sg, t0, u0), cabinPt(i, sg, t0, u1), cabinPt(i, sg, t1, u1), cabinPt(i, sg, t1, u0)));
+    }
+
+    private void build() {
+        // ---- lower body: key sections {y, half width, z bottom, z top}, interpolated smoothly
+        float[][] key = {
+            {-1.86f, .74f, .34f, .96f}, {-1.78f, .81f, .28f, .98f}, {-1.25f, .84f, .26f, .93f}, {-0.20f, .84f, .26f, .89f},
+            {0.75f, .84f, .26f, .86f}, {1.25f, .83f, .27f, .78f}, {1.62f, .80f, .29f, .70f}, {1.85f, .75f, .32f, .62f}, {1.93f, .70f, .36f, .56f}};
+        int SUB = 2, S = (key.length - 1) * SUB + 1;
+        float[][] sec = new float[S][4];
+        for (int k = 0; k + 1 < key.length; k++) {
+            for (int m = 0; m < SUB; m++) {
+                float u = m / (float) SUB, u2 = u * u, u3 = u2 * u;
+                float h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+                float[] sct = sec[k * SUB + m];
+                sct[0] = key[k][0] + (key[k + 1][0] - key[k][0]) * u;
+                for (int q = 1; q < 4; q++) {
+                    float p0 = key[k][q], p1 = key[k + 1][q];
+                    float pm = k > 0 ? key[k - 1][q] : p0, pn = k + 2 < key.length ? key[k + 2][q] : p1;
+                    float m0 = .5f * (p1 - pm) * 1f, m1 = .5f * (pn - p0) * 1f;
+                    float val = h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1;
+                    sct[q] = Math.max(Math.min(p0, p1), Math.min(Math.max(p0, p1), val));
+                }
+            }
+        }
+        System.arraycopy(key[key.length - 1], 0, sec[S - 1], 0, 4);
+        secs = sec;
+        float[][] prof = {{-.80f, 0f}, {.80f, 0f}, {.96f, .10f}, {1f, .28f}, {1f, .62f}, {.94f, .86f}, {.66f, 1f}, {0f, 1.04f},
+                {-.66f, 1f}, {-.94f, .86f}, {-1f, .62f}, {-1f, .28f}, {-.96f, .10f}};
+        int J = prof.length;
+        float[][][] P = new float[S][J][];
+        for (int i = 0; i < S; i++) {
+            float y = sec[i][0], hw = sec[i][1], zb = sec[i][2], zt = sec[i][3];
+            for (int j = 0; j < J; j++) P[i][j] = v(prof[j][0] * hw, y, zb + prof[j][1] * (zt - zb));
+        }
+        float[][][] NV = new float[S][J][];
+        for (int i = 0; i < S; i++) {
+            float zc = (sec[i][2] + sec[i][3]) / 2;
+            for (int j = 0; j < J; j++) {
+                float[] a1 = P[i][(j + 1) % J], a0 = P[i][(j + J - 1) % J], b1 = P[Math.min(S - 1, i + 1)][j], b0 = P[Math.max(0, i - 1)][j];
+                float ux = a1[0] - a0[0], uy = a1[1] - a0[1], uz = a1[2] - a0[2], wx = b1[0] - b0[0], wy = b1[1] - b0[1], wz = b1[2] - b0[2];
+                float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+                float l = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+                if (l < 1e-6f) l = 1;
+                nx /= l; ny /= l; nz /= l;
+                if (nx * P[i][j][0] + (j == 0 || j == 1 ? -1 : 0) * 0 + nz * (P[i][j][2] - zc) < 0 && j != 0 && j != 1) { nx = -nx; ny = -ny; nz = -nz; }
+                NV[i][j] = new float[]{nx, ny, nz};
+            }
+        }
+        for (int i = 0; i + 1 < S; i++) {
+            float[] ctr = v(0, (sec[i][0] + sec[i + 1][0]) / 2, (sec[i][2] + sec[i][3]) / 2);
+            for (int j = 1; j < J; j++) {
+                int j1 = (j + 1) % J;
+                boolean sill = j == 1 || j == 2 || j == 11 || j == 12;
+                Face fc = mk(PAINT, sill ? 0xFF0C0E12 : PAINT_COL, 0, ctr, cat(P[i][j], P[i][j1], P[i + 1][j1], P[i + 1][j]));
+                fc.smooth = true;
+                fc.grp = 1;
+                float[] n0 = NV[i][j], n0b = NV[i + 1][j], n1 = NV[i][j1], n1b = NV[i + 1][j1];
+                fc.vn = new float[]{n0[0] + n0b[0], n0[1] + n0b[1], n0[2] + n0b[2], n1[0] + n1b[0], n1[1] + n1b[1], n1[2] + n1b[2]};
+                for (int q = 0; q < 6; q += 3) {
+                    float l = (float) Math.sqrt(fc.vn[q] * fc.vn[q] + fc.vn[q + 1] * fc.vn[q + 1] + fc.vn[q + 2] * fc.vn[q + 2]);
+                    if (l > 1e-6f) { fc.vn[q] /= l; fc.vn[q + 1] /= l; fc.vn[q + 2] /= l; }
+                }
+                fixed.add(fc);
+            }
+        }
+        float[] bc = v(0, 0, .6f);
+        for (int k : new int[]{0, S - 1}) {
+            float[] pts = new float[0];
+            for (int j = 0; j < J; j++) pts = cat(pts, P[k][j]);
+            Face cap = mk(PAINT, PAINT_COL, 0, bc, pts);
+            cap.grp = 1;
+            fixed.add(cap);
+        }
+        // grille and bumper intake on the nose
+        fixed.add(mk(DARK, 0xFF0A0C10, .02f, bc, -.26f, 1.934f, .40f, .26f, 1.934f, .40f, .28f, 1.934f, .50f, -.28f, 1.934f, .50f));
+        fixed.add(mk(DARK, 0xFF0A0C10, .02f, bc, -.44f, 1.936f, .335f, .44f, 1.936f, .335f, .44f, 1.936f, .37f, -.44f, 1.936f, .37f));
+
+        // ---- lights and plate
+        for (int s = -1; s <= 1; s += 2) {
+            Face hl = mk(EMIT, 0, .03f, bc, s * .30f, 1.934f, .46f, s * .68f, 1.934f, .50f, s * .66f, 1.934f, .60f, s * .30f, 1.934f, .56f);
+            hl.tag = T_HEAD; fixed.add(hl);
+            Face drl = mk(EMIT, 0, .04f, bc, s * .32f, 1.936f, .43f, s * .66f, 1.936f, .47f, s * .66f, 1.936f, .49f, s * .32f, 1.936f, .45f);
+            drl.tag = T_DRL; fixed.add(drl);
+            Face tl = mk(EMIT, 0, .03f, bc, s * .40f, -1.866f, .56f, s * .74f, -1.866f, .56f, s * .74f, -1.866f, .86f, s * .42f, -1.866f, .82f);
+            tl.tag = T_TAIL; fixed.add(tl);
+        }
+        Face plate = mk(EMIT, 0, .03f, bc, -.24f, -1.866f, .46f, .24f, -1.866f, .46f, .24f, -1.866f, .58f, -.24f, -1.866f, .58f);
+        plate.tag = T_PLATE; fixed.add(plate);
+
+        // ---- cabin: stations {y, half width base, half width roof, z base, z roof}
+        int cabinStart = fixed.size();
+        cs = new float[][]{{.80f, .72f, .72f, 0f, 0f}, {.05f, .75f, .60f, 0f, 1.38f}, {-1.00f, .75f, .60f, 0f, 1.40f}, {-1.72f, .73f, .62f, 0f, 1.34f}};
+        for (float[] st : cs) { st[3] = bodyTop(st[0]) - .015f; if (st[4] < st[3] + .001f) st[4] = st[3]; }
+        float[][][] cr = new float[4][4][];
+        for (int i = 0; i < 4; i++) {
+            cr[i][0] = v(-cs[i][1], cs[i][0], cs[i][3]); cr[i][1] = v(cs[i][1], cs[i][0], cs[i][3]);
+            cr[i][2] = v(cs[i][2], cs[i][0], cs[i][4]); cr[i][3] = v(-cs[i][2], cs[i][0], cs[i][4]);
+        }
+        for (int i = 0; i < 3; i++) {
+            float[] ctr = v(0, (cs[i][0] + cs[i + 1][0]) / 2, 1.0f);
+            Face top = mk(i == 1 ? PAINT : GLASS, i == 1 ? PAINT_COL : 0, 0, ctr, cat(cr[i][3], cr[i][2], cr[i + 1][2], cr[i + 1][3]));
+            if (i == 1) { top.smooth = true; top.vn = new float[]{-.30f, 0, .95f, .30f, 0, .95f}; }
+            top.hatch = i == 2;
+            fixed.add(top);
+        }
+        for (int sg = -1; sg <= 1; sg += 2) {
+            fixed.add(side(0, sg, 0f, 1f, 0f, 1f, PAINT));                       // A pillar
+            fixed.add(side(1, sg, 0f, .14f, 0f, 1f, PAINT));                     // sill
+            fixed.add(side(1, sg, .88f, 1f, 0f, 1f, PAINT));                     // roof rail
+            fixed.add(side(1, sg, .14f, .88f, 0f, .40f, GLASS));                 // front door window
+            fixed.add(side(1, sg, .14f, .88f, .40f, .47f, PAINT));               // B pillar
+            fixed.add(side(1, sg, .14f, .88f, .47f, 1f, GLASS));                 // rear door window
+            fixed.add(side(2, sg, 0f, 1f, 0f, 1f, PAINT));                       // C pillar
+        }
+        fixed.add(mk(PAINT, PAINT_COL, 0, v(0, -1.2f, 1f), cat(cr[3][0], cr[3][1], cr[3][2], cr[3][3])));       // rear sill of the hatch
+
+        for (int q = cabinStart; q < fixed.size(); q++) fixed.get(q).grp = 2;
+
+        // ---- mirrors and door handles
+        for (int sg = -1; sg <= 1; sg += 2) {
+            float xa = sg * .72f, xb = sg * .99f;
+            int m0 = fixed.size();
+            box(Math.min(xa, xb), Math.max(xa, xb), .40f, .62f, .97f, 1.08f, PAINT, PAINT_COL, .03f);
+            for (int q = m0; q < fixed.size(); q++) fixed.get(q).grp = 3;
+            box(Math.min(sg * .845f, sg * .885f), Math.max(sg * .845f, sg * .885f), -.12f, .10f, .79f, .83f, RIM, 0xFF8F98A8, .06f);
+            box(Math.min(sg * .845f, sg * .885f), Math.max(sg * .845f, sg * .885f), -.86f, -.64f, .79f, .83f, RIM, 0xFF8F98A8, .06f);
+        }
+
+        // ---- wheels
+        float r = .31f;
+        int N = 14;
+        for (int s = -1; s <= 1; s += 2) {
+            for (float yc : new float[]{1.20f, -1.15f}) {
+                float xo = s * .905f, xi = s * .70f;
+                float[] ctr = v(s * .80f, yc, .31f);
+                float[] disc = new float[0], rim = new float[0], hub = new float[0];
+                for (int k = 0; k < N; k++) {
+                    float a0 = (float) (2 * Math.PI * k / N), a1 = (float) (2 * Math.PI * (k + 1) / N);
+                    float y0 = yc + r * (float) Math.cos(a0), z0 = .31f + r * (float) Math.sin(a0);
+                    float y1 = yc + r * (float) Math.cos(a1), z1 = .31f + r * (float) Math.sin(a1);
+                    fixed.add(mk(TIRE, 0xFF14161B, 0, ctr, xo, y0, z0, xi, y0, z0, xi, y1, z1, xo, y1, z1));
+                    disc = cat(disc, v(xo, y0, z0));
+                    rim = cat(rim, v(xo + s * .004f, yc + r * .70f * (float) Math.cos(a0), .31f + r * .70f * (float) Math.sin(a0)));
+                    hub = cat(hub, v(xo + s * .008f, yc + r * .26f * (float) Math.cos(a0), .31f + r * .26f * (float) Math.sin(a0)));
+                }
+                fixed.add(mk(TIRE, 0xFF1A1D23, .01f, ctr, disc));
+                fixed.add(mk(RIM, 0xFF7C8596, .02f, ctr, rim));
+                fixed.add(mk(HUB, 0xFFC4CBD8, .03f, ctr, hub));
+            }
+        }
+
+        // ---- wheel arches
+        for (int sg = -1; sg <= 1; sg += 2) {
+            for (float yc : new float[]{1.20f, -1.15f}) {
+                float[] arch = new float[0];
+                for (int k = 0; k <= 12; k++) {
+                    float a = (float) (Math.PI * k / 12);
+                    arch = cat(arch, v(sg * .852f, yc + .39f * (float) Math.cos(a), .31f + .39f * (float) Math.sin(a)));
+                }
+                fixed.add(mk(DARK, 0xFF07090D, .045f, bc, arch));
+            }
+        }
+
+        // ---- door seams
+        for (int s = -1; s <= 1; s += 2) {
+            for (float y0 : new float[]{.78f, -.18f, -1.12f}) {
+                fixed.add(mk(DARK, 0x66000000, .05f, bc, s * .846f, y0 + .01f, .42f, s * .846f, y0 - .01f, .42f, s * .846f, y0 - .01f, .92f, s * .846f, y0 + .01f, .92f));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ camera
+
+    private boolean cam(Face fc, Item it) {
+        int n = fc.p.length / 3;
+        float ey = (float) Math.toRadians(elev), sy_ = (float) Math.sin(ey), cy_ = (float) Math.cos(ey);
+        float yw = (float) Math.toRadians(yaw), sw = (float) Math.sin(yw), cw = (float) Math.cos(yw);
+        float sum = 0, mx = 0, my = 0, mz = 0;
+        for (int i = 0; i < n; i++) {
+            float x = fc.p[i * 3], y = fc.p[i * 3 + 1], z = fc.p[i * 3 + 2] - .7f;
+            float x1 = x * cw - y * sw, y1 = x * sw + y * cw;
+            float X = x1, Y = y1 * sy_ + z * cy_, Z = y1 * cy_ - z * sy_ + D;
+            if (Z < 1f) return false;
+            tmpX[i] = X; tmpY[i] = Y; tmpZ[i] = Z;
+            sum += Z; mx += X; my += Y; mz += Z;
+        }
+        if (fc.cull) {
+            float nx1 = fc.nx * cw - fc.ny * sw, ny1 = fc.nx * sw + fc.ny * cw;
+            float nX = nx1, nY = ny1 * sy_ + fc.nz * cy_, nZ = ny1 * cy_ - fc.nz * sy_;
+            if (nX * mx / n + nY * my / n + nZ * mz / n >= 0) return false;
+        }
+        it.f = fc;
+        it.key = fc.grp == 0 ? sum / n - fc.bias : D - (fc.grp - 1) * .02f - fc.bias;
+        it.sx = new float[n]; it.sy = new float[n];
+        for (int i = 0; i < n; i++) {
+            it.sx[i] = ox + f * tmpX[i] / tmpZ[i];
+            it.sy[i] = oy - f * tmpY[i] / tmpZ[i];
+        }
+        return true;
+    }
+
+    private static int scale(int c, float k) {
+        int r = Math.min(255, Math.max(0, Math.round(((c >> 16) & 255) * k)));
+        int g = Math.min(255, Math.max(0, Math.round(((c >> 8) & 255) * k)));
+        int b = Math.min(255, Math.max(0, Math.round((c & 255) * k)));
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    private float hx, hy, hz, vwx, vwy, vwz;
+
+    private static int mixWhite(int c, float a) {
+        a = Math.max(0f, Math.min(1f, a));
+        int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+        r += (int) ((255 - r) * a); g += (int) ((255 - g) * a); b += (int) ((255 - b) * a);
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    private int lit(int kind, int base, float nx, float ny, float nz) {
+        float ndl = Math.max(0f, nx * LX + ny * LY + nz * LZ);
+        float ndh = Math.max(0f, nx * hx + ny * hy + nz * hz);
+        switch (kind) {
+            case PAINT: {
+                float ndv = Math.max(0f, Math.min(1f, nx * vwx + ny * vwy + nz * vwz));
+                float rim = (float) Math.pow(1f - ndv, 3f);
+                float sky = .16f * Math.max(0f, nz) * (.5f + .5f * ndl);
+                int col = scale(base, .55f + .9f * ndl);
+                col = mixWhite(col, sky + .30f * rim * (.4f + ndl) + .85f * (float) Math.pow(ndh, 34));
+                return col;
+            }
+            case GLASS: return mixWhite(scale(0xFF16233A, .30f + .65f * ndl + .20f * Math.max(0f, nz)), .85f * (float) Math.pow(ndh, 40));
+            case TIRE: return scale(base, .85f + .3f * ndl);
+            default: return scale(base, .55f + .75f * ndl);
+        }
+    }
+
+    private void addDoor(List<Face> out, int idx, float sx, float yf, float yr, float a) {
+        float th = (float) Math.toRadians(58 * a), cs = (float) Math.cos(th), sn = (float) Math.sin(th);
+        float L = yf - yr, hx = sx * .846f;
+        float[] b = v(0, 0, .6f);
+        // interior of the opening
+        out.add(mk(DARK, 0xFF06080C, .06f, b, hx, yf, .40f, hx, yr, .40f, hx, yr, .93f, hx, yf, .93f));
+        float[][] lowerA = {{0, .40f}, {L, .40f}, {L, .93f}, {0, .93f}};
+        float[][] winA = {{L * .03f, .95f}, {L * .97f, .95f}, {L * .90f, 1.36f}, {L * .10f, 1.36f}};
+        for (int w = 0; w < 2; w++) {
+            float[][] q = w == 0 ? lowerA : winA;
+            float[] pts = new float[12];
+            for (int i = 0; i < 4; i++) {
+                pts[i * 3] = hx + sx * q[i][0] * sn;
+                pts[i * 3 + 1] = yf - q[i][0] * cs;
+                pts[i * 3 + 2] = q[i][1];
+            }
+            Face fc = mk(w == 0 ? PAINT : GLASS, PAINT_COL, .10f, null, pts);
+            fc.cull = false;
+            fc.tag = T_DOOR;
+            out.add(fc);
+        }
+    }
+
+    private void addHatch(List<Face> out, float a) {
+        float[] b = v(0, -1.2f, 1f);
+        out.add(mk(DARK, 0xFF06080C, .06f, b, -.60f, -1.00f, 1.40f, .60f, -1.00f, 1.40f, .62f, -1.72f, 1.34f, -.62f, -1.72f, 1.34f));
+        float phi = (float) Math.toRadians(68 * a), cp = (float) Math.cos(phi), sp = (float) Math.sin(phi);
+        float dy = -.72f * cp - .06f * sp, dz = .72f * sp - .06f * cp;
+        Face fc = mk(GLASS, 0, .10f, null, -.60f, -1.00f, 1.40f, .60f, -1.00f, 1.40f, .62f, -1.00f + dy, 1.40f + dz, -.62f, -1.00f + dy, 1.40f + dz);
+        fc.cull = false;
+        fc.tag = T_DOOR;
+        out.add(fc);
+    }
+
+    // ------------------------------------------------------------------ draw
+
+    @Override protected void onDraw(Canvas c) {
+        float w = getWidth(), h = getHeight();
+        boolean ok = car.valid();
+        int doors = ok ? car.doors : 0;
+        long now = SystemClock.uptimeMillis();
+        boolean moving = false;
+
+        int[] bits = {CarData.DOOR_FL, CarData.DOOR_FR, CarData.DOOR_RL, CarData.DOOR_RR, CarData.DOOR_TRUNK};
+        for (int i = 0; i < 5; i++) {
+            float tg = (doors & bits[i]) != 0 ? 1f : 0f;
+            amt[i] += (tg - amt[i]) * 0.17f;
+            if (Math.abs(tg - amt[i]) < 0.01f) amt[i] = tg; else moving = true;
+        }
+
+        // camera: drift toward the open side, lower for the tailgate, idle sway otherwise
+        boolean left = amt[0] > .3f || amt[2] > .3f, right = amt[1] > .3f || amt[3] > .3f, trunk = amt[4] > .3f;
+        float tYaw = trunk ? 28f : left && right ? 180f : left ? 128f : right ? 205f : 163f;
+        float tElev = trunk ? 34f : 42f;
+        float sway = 4f * (float) Math.sin(now / 1900.0);
+        float dyaw = ((tYaw + sway - yaw) % 360f + 540f) % 360f - 180f;
+        yaw += dyaw * 0.07f;
+        elev += (tElev - elev) * 0.07f;
+        if (Math.abs(dyaw) > .4f || Math.abs(tElev - elev) > .4f) moving = true;
+
+        float se = (float) Math.sin(Math.toRadians(elev));
+        {
+            float ce = (float) Math.cos(Math.toRadians(elev)), yw = (float) Math.toRadians(yaw);
+            float vx = -ce * (float) Math.sin(yw), vy = -ce * (float) Math.cos(yw), vz = se;
+            float ax = LX + vx, ay = LY + vy, az = LZ + vz, al = (float) Math.sqrt(ax * ax + ay * ay + az * az);
+            hx = ax / al; hy = ay / al; hz = az / al;
+            vwx = vx; vwy = vy; vwz = vz;
+        }
+        f = Math.min(w / 4.5f, h / 4.4f) * D;
+        ox = w / 2f;
+        oy = h * 0.52f;
+
+        // contact shadow
+        c.save();
+        c.translate(ox, oy + .6f * (f / D) * (float) Math.cos(Math.toRadians(elev)));
+        c.scale(1f, Math.max(.35f, se) * 0.9f);
+        p.setShader(new RadialGradient(0, 0, (f / D) * 1.75f, 0xAA000000, 0x00000000, Shader.TileMode.CLAMP));
+        c.drawCircle(0, 0, (f / D) * 1.75f, p);
+        p.setShader(null);
+        c.restore();
+
+        // ground glow
+        float pulse = ok ? 0.72f + 0.28f * (float) Math.sin(now / 700.0) : 0.35f;
+        int glowCol = ok ? Ui.ACCENT : 0xFF5A6272;
+        float gs = f / D;
+        c.save();
+        c.translate(ox, oy + .7f * gs * (float) Math.cos(Math.toRadians(elev)));
+        c.scale(1f, Math.max(.35f, se) * 0.95f);
+        p.setShader(new RadialGradient(0, 0, gs * 1.9f, (((int) (0x5C * pulse)) << 24) | (glowCol & 0xFFFFFF), glowCol & 0xFFFFFF, Shader.TileMode.CLAMP));
+        c.drawCircle(0, 0, gs * 1.9f, p);
+        p.setShader(null);
+        c.restore();
+
+        // gather faces
+        items.clear();
+        for (Face fc : fixed) {
+            if (fc.hatch && amt[4] > .02f) continue;
+            Item it = new Item();
+            if (cam(fc, it)) items.add(it);
+        }
+        List<Face> dyn = new ArrayList<>();
+        float[] yf = {.78f, .78f, -.18f, -.18f}, yr = {-.18f, -.18f, -1.12f, -1.12f};
+        for (int i = 0; i < 4; i++) if (amt[i] > .02f) addDoor(dyn, i, i % 2 == 0 ? -1f : 1f, yf[i], yr[i], amt[i]);
+        if (amt[4] > .02f) addHatch(dyn, amt[4]);
+        if (ok && Math.cos(Math.toRadians(yaw)) > -.25) {
+            for (int s = -1; s <= 1; s += 2) {
+                Face bm = mk(BEAM, 0, 0f, null, s * .62f, 1.98f, .02f, s * .34f, 1.98f, .02f, s * .22f, 2.9f, .02f, s * .80f, 2.9f, .02f);
+                bm.cull = false;
+                dyn.add(bm);
+            }
+        }
+        for (Face fc : dyn) { Item it = new Item(); if (cam(fc, it)) items.add(it); }
+        Collections.sort(items, new Comparator<Item>() {
+            @Override public int compare(Item a, Item b) { return Float.compare(b.key, a.key); }
+        });
+
+        boolean br = ok && car.brake, rv = ok && car.reverse;
+        for (Item it : items) drawItem(c, it, ok, br, rv);
+
+        // tail glow, lock badge
+        float[] tail = proj(0f, -1.96f, .62f);
+        if (br && Math.cos(Math.toRadians(yaw)) > 0.1) {
+            p.setShader(new RadialGradient(tail[0], tail[1], gs * 1.1f, 0x66FF3B30, 0x00FF3B30, Shader.TileMode.CLAMP));
+            c.drawCircle(tail[0], tail[1], gs * 1.1f, p);
+            p.setShader(null);
+        }
+        if (ok && Math.cos(Math.toRadians(yaw)) < -.1) {
+            for (int sg = -1; sg <= 1; sg += 2) {
+                float[] hp = proj(sg * .50f, 1.95f, .53f);
+                p.setShader(new RadialGradient(hp[0], hp[1], gs * .34f, 0x55CFE6FF, 0x00CFE6FF, Shader.TileMode.CLAMP));
+                c.drawCircle(hp[0], hp[1], gs * .34f, p);
+            }
+            p.setShader(null);
+        }
+        if (ok) drawLock(c, proj(0f, -.1f, 1.43f), gs);
+
+        if (moving || ok) postInvalidateDelayed(33);
+    }
+
+    private float[] proj(float x, float y, float z) {
+        float ey = (float) Math.toRadians(elev), yw = (float) Math.toRadians(yaw);
+        float z0 = z - .7f, x1 = x * (float) Math.cos(yw) - y * (float) Math.sin(yw), y1 = x * (float) Math.sin(yw) + y * (float) Math.cos(yw);
+        float Y = y1 * (float) Math.sin(ey) + z0 * (float) Math.cos(ey), Z = y1 * (float) Math.cos(ey) - z0 * (float) Math.sin(ey) + D;
+        return new float[]{ox + f * x1 / Z, oy - f * Y / Z};
+    }
+
+    private void drawLock(Canvas c, float[] at, float gs) {
+        float s = gs * .17f;
+        ln.setShader(null);
+        ln.setColor(0xDDFFFFFF);
+        ln.setStrokeWidth(d * 1.3f);
+        RectF sh = new RectF(at[0] - s * .6f, at[1] - s * 1.35f, at[0] + s * .6f, at[1] - s * .1f);
+        if (car.locked) c.drawArc(sh, 180, 180, false, ln);
+        else c.drawArc(new RectF(sh.left + s * .9f, sh.top - s * .25f, sh.right + s * .9f, sh.bottom - s * .25f), 180, 180, false, ln);
+        p.setShader(null);
+        p.setColor(car.locked ? 0xDDFFFFFF : 0xDD35D0C4);
+        c.drawRoundRect(new RectF(at[0] - s, at[1] - s * .15f, at[0] + s, at[1] + s * 1.1f), d * 1.5f, d * 1.5f, p);
+    }
+
+    private void drawItem(Canvas c, Item it, boolean ok, boolean brake, boolean reverse) {
+        Face fc = it.f;
+        int n = it.sx.length;
+        path.reset();
+        for (int i = 0; i < n; i++) { if (i == 0) path.moveTo(it.sx[i], it.sy[i]); else path.lineTo(it.sx[i], it.sy[i]); }
+        path.close();
+        p.setStyle(Paint.Style.FILL);
+        p.setShader(null);
+
+        if (fc.kind == BEAM) {
+            float x0 = (it.sx[0] + it.sx[1]) / 2, y0 = (it.sy[0] + it.sy[1]) / 2, x1 = (it.sx[2] + it.sx[3]) / 2, y1 = (it.sy[2] + it.sy[3]) / 2;
+            p.setShader(new LinearGradient(x0, y0, x1, y1, 0x1CFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            c.drawPath(path, p);
+            p.setShader(null);
+            return;
+        }
+        if (fc.kind == EMIT) {
+            int col;
+            switch (fc.tag) {
+                case T_HEAD: col = ok ? 0xFFF4F8FF : 0xFF59606E; break;
+                case T_DRL: col = ok ? 0xFF35D0C4 : 0xFF3A404C; break;
+                case T_TAIL: col = brake ? 0xFFFF3B30 : 0xFF9E242B; break;
+                default: col = reverse ? 0xFFFFFFFF : 0xFFB9BFCB; break;
+            }
+            p.setColor(col);
+            c.drawPath(path, p);
+            return;
+        }
+        if (fc.kind == DARK) { p.setColor(fc.color); c.drawPath(path, p); return; }
+
+        float nx = fc.nx, ny = fc.ny, nz = fc.nz;
+        if (!fc.cull) {                                   // two-sided: shade the side facing the camera
+            float yw = (float) Math.toRadians(yaw), ey = (float) Math.toRadians(elev);
+            float nx1 = nx * (float) Math.cos(yw) - ny * (float) Math.sin(yw), ny1 = nx * (float) Math.sin(yw) + ny * (float) Math.cos(yw);
+            float nZ = ny1 * (float) Math.cos(ey) - nz * (float) Math.sin(ey);
+            if (nZ > 0) { nx = -nx; ny = -ny; nz = -nz; }
+        }
+        int base = fc.kind == GLASS ? 0 : fc.color;
+        if (fc.smooth && fc.vn != null) {
+            int c0 = lit(fc.kind, base, fc.vn[0], fc.vn[1], fc.vn[2]), c1 = lit(fc.kind, base, fc.vn[3], fc.vn[4], fc.vn[5]);
+            p.setShader(new LinearGradient((it.sx[0] + it.sx[3]) / 2, (it.sy[0] + it.sy[3]) / 2, (it.sx[1] + it.sx[2]) / 2, (it.sy[1] + it.sy[2]) / 2,
+                    c0, c1, Shader.TileMode.CLAMP));
+        } else {
+            p.setColor(lit(fc.kind, base, nx, ny, nz));
+        }
+        if (fc.grp == 1 || fc.grp == 2) {                // adjacent smooth faces: no AA seams
+            p.setAntiAlias(false);
+            p.setStyle(Paint.Style.FILL_AND_STROKE);
+            p.setStrokeWidth(d * .5f);
+        }
+        c.drawPath(path, p);
+        p.setAntiAlias(true);
+        p.setStyle(Paint.Style.FILL);
+        p.setStrokeWidth(0);
+        p.setShader(null);
+
+        if (fc.kind == GLASS) {
+            if (nz > .35f) { p.setColor(0x10FFFFFF); c.drawPath(path, p); }
+            ln.setShader(null);
+            ln.setStrokeWidth(d * .8f);
+            ln.setColor(0x30FFFFFF);
+            c.drawPath(path, ln);
+        } else if (fc.kind == PAINT && !fc.smooth) {
+            ln.setShader(null);
+            ln.setStrokeWidth(d * .7f);
+            ln.setColor(0x26000000);
+            c.drawPath(path, ln);
+        }
+        if (fc.tag == T_DOOR) {
+            ln.setShader(null);
+            ln.setStrokeWidth(d * 1.6f);
+            ln.setColor(Ui.ACCENT);
+            c.drawPath(path, ln);
+        }
+    }
+}

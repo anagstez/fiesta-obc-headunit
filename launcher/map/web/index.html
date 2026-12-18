@@ -1,0 +1,94 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<link rel="stylesheet" href="lib/maplibre-gl.css">
+<style>
+  html, body, #map { margin: 0; height: 100%; background: #0b0e13; overflow: hidden; }
+  .maplibregl-ctrl-attrib { background: rgba(11,14,19,.55) !important; color: #6b7280 !important; font-size: 9px !important; }
+  .maplibregl-ctrl-attrib a { color: #6b7280 !important; }
+  .maplibregl-ctrl-attrib-button { display: none !important; }
+  #car { width: 54px; height: 54px; }
+</style></head>
+<body><div id="map"></div>
+<script src="lib/maplibre-gl.js"></script>
+<script src="lib/pmtiles.js"></script>
+<script src="lib/basemaps.js"></script>
+<script>
+const protocol = new pmtiles.Protocol();
+maplibregl.addProtocol("pmtiles", protocol.tile);
+// WebView drops the Range header for intercepted requests, so byte ranges travel in the query string
+class QuerySource {
+  constructor(url) { this.url = url; }
+  getKey() { return this.url; }
+  async getBytes(offset, length, signal) {
+    const r = await fetch(this.url + "?o=" + offset + "&l=" + length, { signal });
+    if (!r.ok) throw new Error("tile read " + r.status);
+    return { data: await r.arrayBuffer() };
+  }
+}
+const archive = new pmtiles.PMTiles(new QuerySource("https://map.local/ukraine.pmtiles"));
+protocol.add(archive);
+
+// Tesla-like night palette on top of the Protomaps dark flavor
+const flavor = Object.assign({}, basemaps.namedFlavor("dark"), {
+  background: "#0b0e13", earth: "#10141a", water: "#0c1a2b", ocean_label: "#3f6c9e",
+  park_a: "#0f1c18", park_b: "#0f1c18", wood_a: "#0e1a16", wood_b: "#0e1a16", scrub_a: "#0e1a16", scrub_b: "#0e1a16",
+  industrial: "#12161d", hospital: "#161a22", school: "#141922", buildings: "#1a2029",
+  minor_a: "#232a35", minor_b: "#232a35", minor_service: "#1d232c", other: "#1d232c", link: "#2b3441",
+  major: "#34405a", highway: "#3e6ad0", major_casing_early: "#10141a", major_casing_late: "#10141a",
+  highway_casing_early: "#0b0e13", highway_casing_late: "#0b0e13", railway: "#2a3140"
+});
+const style = {
+  version: 8,
+  glyphs: "https://map.local/fonts/{fontstack}/{range}.pbf",
+  sprite: "https://map.local/sprites/dark",
+  sources: { protomaps: { type: "vector", url: "pmtiles://https://map.local/ukraine.pmtiles",
+             attribution: "© OpenStreetMap contributors · Protomaps" } },
+  layers: basemaps.layers("protomaps", flavor, { lang: "uk" }).filter(l => !/^(pois|address_label)/.test(l.id))   // no POI clutter
+};
+
+const map = new maplibregl.Map({
+  container: "map", style, center: [31.2, 48.35], zoom: 5.5, pitch: 0, bearing: 0,
+  maxZoom: 18, minZoom: 4, maxPitch: 75, fadeDuration: 0, attributionControl: false,
+  pixelRatio: Math.min(window.devicePixelRatio, 2)
+});
+
+// the car
+const el = document.createElement("div");
+el.id = "car";
+el.innerHTML = '<svg viewBox="0 0 54 54" width="54" height="54"><defs>' +
+  '<radialGradient id="g" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#3e8bff" stop-opacity=".55"/><stop offset="1" stop-color="#3e8bff" stop-opacity="0"/></radialGradient>' +
+  '<linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#35d0c4"/><stop offset="1" stop-color="#3e8bff"/></linearGradient></defs>' +
+  '<circle cx="27" cy="27" r="26" fill="url(#g)"/>' +
+  '<path d="M27 8 L40 42 L27 35 L14 42 Z" fill="url(#a)" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/></svg>';
+const car = new maplibregl.Marker({ element: el, rotationAlignment: "map", pitchAlignment: "map" })
+  .setLngLat([31.2, 48.35]).addTo(map);
+
+let pad = { left: 0, top: 0, right: 0, bottom: 0 };
+let pos = null, heading = 0, follow = true, lastTouch = 0, haveFix = false;
+function zoomFor(kmh) { return kmh > 90 ? 15.0 : kmh > 60 ? 15.5 : kmh > 30 ? 16.0 : 16.6; }
+function camera(kmh, duration) {
+  if (!pos) return;
+  map.easeTo({ center: pos, bearing: heading, pitch: 58, zoom: zoomFor(kmh || 0), duration: duration,
+               easing: t => t, padding: pad, offset: [0, map.getContainer().clientHeight * 0.04] });
+}
+// called from Android on every GPS fix
+window.gps = function (lat, lon, brg, kmh) {
+  pos = [lon, lat];
+  if (kmh > 3 && brg >= 0) {
+    let d = ((brg - heading + 540) % 360) - 180;          // shortest turn, light smoothing
+    heading = (heading + d * 0.6 + 360) % 360;
+  }
+  car.setLngLat(pos).setRotation(heading);
+  if (!haveFix) { haveFix = true; map.jumpTo({ center: pos, zoom: 16, pitch: 58, bearing: heading, padding: pad }); }
+  else if (follow) camera(kmh, 950);
+  else if (Date.now() - lastTouch > 12000) { follow = true; camera(kmh, 600); }
+};
+window.setPad = function (l, t, r, b) { pad = { left: l, top: t, right: r, bottom: b }; map.setPadding(pad); if (pos) camera(0, 300); };
+window.recenter = function () { follow = true; camera(0, 500); };
+map.on("dragstart", () => { follow = false; lastTouch = Date.now(); });
+map.on("zoomstart", e => { if (e.originalEvent) { follow = false; lastTouch = Date.now(); } });
+map.on("rotatestart", e => { if (e.originalEvent) { follow = false; lastTouch = Date.now(); } });
+map.on("error", e => console.log("maperr " + (e.error && e.error.message)));
+map.on("load", () => console.log("maploaded"));
+</script></body></html>

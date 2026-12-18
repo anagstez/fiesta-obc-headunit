@@ -1,0 +1,9 @@
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+.DS_Store
+
+# local-only
+dumps/
+.claude/settings.local.json

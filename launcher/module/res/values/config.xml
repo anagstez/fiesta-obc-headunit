@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- receiver (car kit) roles -->
+    <bool name="profile_supported_a2dp_sink">true</bool>
+    <bool name="profile_supported_avrcp_controller">true</bool>
+    <bool name="profile_supported_hfpclient">false</bool>
+    <bool name="hfp_client_connection_service_enabled">false</bool>
+    <bool name="profile_supported_pbapclient">true</bool>
+    <bool name="a2dp_sink_automatically_request_audio_focus">true</bool>
+    <!-- source roles conflict with receiver roles -->
+    <bool name="profile_supported_a2dp">false</bool>
+    <bool name="profile_supported_avrcp_target">false</bool>
+    <bool name="profile_supported_hs_hfp">false</bool>
+    <!-- show calls here, keep the voice on the other phone -->
+    <bool name="headset_client_initial_audio_route_allowed">false</bool>
+</resources>
