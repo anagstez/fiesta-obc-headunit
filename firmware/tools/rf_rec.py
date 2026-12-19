@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Record the CC1101 tyre-sensor sniffer ('R' over USB) to a timestamped log in dumps/.
+"""Record packets of the CC1101 TPMS receiver (tyre pressure sensors, 'R' over USB) to a timestamped log in dumps/.
+
+Purpose: only aftermarket 433 MHz tyre pressure/temperature sensors, to work out their protocol and show the
+pressures on the OBC. Receive-only: the CC1101 never transmits. Other 433 MHz devices (keys, fobs, remotes) are
+out of scope for this project and are not analysed.
 
 usage: rf_rec.py [OUT.log] [--sec N] [--ook] [--raw] [--port P]
   OUT.log   default dumps/rf-<date>-<time>.log
   --sec N   stop after N seconds (default: until Ctrl-C)
-  --ook     start in OOK instead of 2-FSK ('M')
-  --raw     noise filter off ('Q'): every burst, not only those with a regular edge run
+  --ook     start in ASK/OOK instead of 2-FSK ('M'); TPMS sensors use either
+  --raw     noise filter off ('Q'): every packet, not only those with a regular edge run
 Line format: "<seconds since start> RF <ms> <FSK|OOK> rssi=<dBm> n=<edges>: <+high_us -low_us ...>"
 (positive = GDO0 was high for that long, negative = low). Firmware log lines of the cc1101 module are kept too.
-Opening the port resets the board, so the sniffer is started here; it is switched off again on exit. Needs pyserial.
+Opening the port resets the board, so the receiver is started here; it is switched off again on exit. Needs pyserial.
 """
 import argparse, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,11 +45,11 @@ def cmd(c, wait_for):
 
 
 if a.ook:
-    cmd(b"M", "next start")                      # sniffer is off now: M only flips the mode for the next start
+    cmd(b"M", "next start")                      # receiver is off now: M only flips the modulation for the next start
 if a.raw:
     cmd(b"Q", "noise filter")                    # firmware default is ON, this switches it OFF
-if "sniffer on" not in cmd(b"R", "sniffer on"):
-    sys.exit("CC1101 did not start: check the module wiring (see README, no 'VERSION=0x14' in the log)")
+if "tpms rx on" not in cmd(b"R", "tpms rx on"):
+    sys.exit("CC1101 TPMS receiver did not start: check the module wiring (see README, no 'VERSION=0x14' in the log)")
 
 print(f"recording to {path}  (Ctrl-C to stop)")
 t0, n = time.time(), 0
@@ -60,5 +64,5 @@ try:
             print(f"{time.time() - t0:7.1f}s  {line[:90]}")
 except KeyboardInterrupt:
     pass
-cmd(b"R", None)                                  # leave the sniffer off
+cmd(b"R", None)                                  # leave the receiver off
 print(f"{n} bursts -> {path}")

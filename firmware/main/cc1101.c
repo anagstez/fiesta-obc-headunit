@@ -147,7 +147,7 @@ static void print_burst(uint32_t from, uint32_t to, int peak)
     printf("\n");
 }
 
-static void sniff_task(void *arg)
+static void tpms_task(void *arg)
 {
     int floor10 = rssi_dbm() * 10;          /* noise floor, 0.1 dB, slow average (starts at the first reading) */
     bool in_burst = false;
@@ -184,12 +184,12 @@ static void sniff_task(void *arg)
     gpio_intr_disable(CC_PIN_GDO0);
     gpio_isr_handler_remove(CC_PIN_GDO0);
     strobe(0x36);
-    ESP_LOGI(TAG, "sniffer off");
+    ESP_LOGI(TAG, "tpms rx off");
     task_up = false;
     vTaskDelete(NULL);
 }
 
-void cc1101_sniff_toggle(void)
+void cc1101_tpms_toggle(void)
 {
     if (run) { run = false; return; }
     if (task_up) return;                    /* still stopping */
@@ -204,6 +204,7 @@ void cc1101_sniff_toggle(void)
     gpio_set_level(CC_PIN_SCK, 0);
 
     if (!probe()) {
+        gpio_intr_disable(CC_PIN_GDO0);     /* gpio_config() enabled it; the pin floats without a module */
         ESP_LOGE(TAG, "no module: check 3V3, SCK=%d SI=%d SO=%d CSN=%d", CC_PIN_SCK, CC_PIN_MOSI, CC_PIN_MISO, CC_PIN_CS);
         return;
     }
@@ -211,17 +212,17 @@ void cc1101_sniff_toggle(void)
     ESP_ERROR_CHECK(gpio_isr_handler_add(CC_PIN_GDO0, on_gdo0, NULL));
     gpio_intr_enable(CC_PIN_GDO0);
     run = task_up = true;
-    xTaskCreate(sniff_task, "cc1101", 3072, NULL, 2, NULL);
-    ESP_LOGI(TAG, "sniffer on, 433.92 MHz %s ('M' switches)", fsk ? "2-FSK" : "OOK");
+    xTaskCreate(tpms_task, "cc1101", 3072, NULL, 2, NULL);
+    ESP_LOGI(TAG, "tpms rx on, 433.92 MHz %s ('M' switches)", fsk ? "2-FSK" : "OOK");
 }
 
-void cc1101_sniff_filter(void)
+void cc1101_tpms_filter(void)
 {
     filt = !filt;
     ESP_LOGI(TAG, "noise filter %s", filt ? "ON (bursts with a regular edge run only)" : "OFF (every burst)");
 }
 
-void cc1101_sniff_mode(void)
+void cc1101_tpms_mode(void)
 {
     fsk = !fsk;
     retune = true;

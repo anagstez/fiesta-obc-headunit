@@ -2293,9 +2293,9 @@ void app_main(void)
                 else if (line[0] == 'P' && ENABLE_CRUISE) { ui_preview = (ui_preview + 1) % 4; ui_preview_tick = now; }
                 else if (line[0] == 'F') fb_dump = true;
                 else if (line[0] == 'O') ui_doors = (ui_doors + 1) % 6;
-                else if (line[0] == 'R') cc1101_sniff_toggle();     /* 433.92 MHz tyre-sensor sniffer, receive only */
-                else if (line[0] == 'M') cc1101_sniff_mode();
-                else if (line[0] == 'Q') cc1101_sniff_filter();
+                else if (line[0] == 'R') cc1101_tpms_toggle();     /* TPMS receiver (tyre sensors), receive only */
+                else if (line[0] == 'M') cc1101_tpms_mode();
+                else if (line[0] == 'Q') cc1101_tpms_filter();
                 else if (line[0] == 'S') cruise_toggle();
                 else if (line[0] == 'K') ble_link_forget();         /* forget the paired phone */
                 else if (line[0] == '+') cruise_adjust(cc_step);
