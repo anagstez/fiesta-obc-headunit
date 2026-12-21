@@ -12,7 +12,9 @@
 /* 'R': start/stop. The chip is probed on every start; without a module it only logs an error.
  * gpio_install_isr_service() must have been called before. */
 void cc1101_tpms_toggle(void);
-/* 'Q': noise filter on/off (on: only bursts with a run of >=16 equal-length edges are printed) */
+/* 'Q': noise filter on/off (on: only bursts with a run of >=12 equal high+low periods are printed) */
 void cc1101_tpms_filter(void);
 /* 'M': switch 2-FSK <-> OOK demodulator */
 void cc1101_tpms_mode(void);
+/* 'Y': next 2-FSK demodulator preset (deviation + channel bandwidth), applied at once while receiving */
+void cc1101_tpms_profile(void);

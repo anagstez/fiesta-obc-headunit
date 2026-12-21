@@ -21,11 +21,23 @@ static const char *TAG = "cc1101";
 static volatile uint16_t ring[RING_N];      /* bit 15 = level that just ended, bits 0..14 = its length, us */
 static volatile uint32_t head;
 static int64_t last_edge;
-static volatile bool run, fsk = true, retune;
+static volatile bool run, fsk = false, retune;   /* OOK by default: the sensor is ASK (see CLAUDE.md) */
 static bool task_up;
 static volatile bool filt = true;           /* print only bursts with a regular run of edges */
 
-#define RUN_EDGES  16        /* a preamble/clock run: this many consecutive edges of one length (+-20 %) */
+/* 2-FSK demodulator presets, 'Y' cycles them (tuning to the sensor: deviation and channel bandwidth).
+ * DEVIATN: f = 26 MHz / 2^17 * (8 + M) * 2^E; MDMCFG4 high nibble: BW = 26 MHz / (8 * (4 + M) * 2^E), low nibble = DRATE_E 8 */
+static const struct { uint8_t deviatn, mdmcfg4; const char *name; } FSK_PROF[] = {
+    { 0x47, 0x58, "dev 47.6 kHz, bw 325 kHz" },
+    { 0x43, 0x88, "dev 34.9 kHz, bw 203 kHz" },
+    { 0x35, 0x98, "dev 20.6 kHz, bw 162 kHz" },
+    { 0x35, 0xA8, "dev 20.6 kHz, bw 135 kHz" },
+    { 0x27, 0xC8, "dev 11.9 kHz, bw 102 kHz" },
+};
+#define FSK_PROFS (int)(sizeof(FSK_PROF) / sizeof(FSK_PROF[0]))
+static volatile int prof;
+
+#define RUN_PERIODS 12       /* a preamble/clock run: this many consecutive high+low periods of one length (+-20 %) */
 #define RUN_MIN_US 25        /* shorter edges are receiver glitches */
 #define RUN_MAX_US 1500
 
@@ -91,18 +103,22 @@ static void configure(bool use_fsk)
         { 0x23, 0xE9 }, { 0x24, 0x2A }, { 0x25, 0x00 }, { 0x26, 0x1F },   /* FSCAL */
         { 0x2C, 0x81 }, { 0x2D, 0x35 }, { 0x2E, 0x09 },                   /* TEST2..0 */
     };
-    static const uint8_t fsk_regs[][2] = {  /* 2-FSK, ~19.2 kBd, deviation ~47 kHz */
-        { 0x10, 0x59 }, { 0x11, 0x83 }, { 0x12, 0x00 }, { 0x15, 0x47 },
+    static const uint8_t fsk_regs[][2] = {  /* 2-FSK, ~9.8 kBd (bench sensor: 102 us symbols, Manchester), deviation ~47 kHz */
+        { 0x10, 0x58 }, { 0x11, 0x8B }, { 0x12, 0x00 }, { 0x15, 0x47 },
         { 0x1B, 0x43 }, { 0x1C, 0x40 }, { 0x1D, 0x91 }, { 0x22, 0x10 },
     };
-    static const uint8_t ook_regs[][2] = {  /* OOK, ~4.8 kBd */
-        { 0x10, 0x57 }, { 0x11, 0x83 }, { 0x12, 0x30 }, { 0x15, 0x15 },
+    static const uint8_t ook_regs[][2] = {  /* OOK, ~9.8 kBd (bench sensor: 102 us symbols; its monitor has an ASK-only receiver) */
+        { 0x10, 0x58 }, { 0x11, 0x8B }, { 0x12, 0x30 }, { 0x15, 0x15 },
         { 0x1B, 0x07 }, { 0x1C, 0x00 }, { 0x1D, 0x91 }, { 0x22, 0x11 },
     };
     strobe(0x36);                           /* SIDLE */
     for (unsigned i = 0; i < sizeof(common) / 2; i++) wr(common[i][0], common[i][1]);
     const uint8_t (*m)[2] = use_fsk ? fsk_regs : ook_regs;
     for (unsigned i = 0; i < sizeof(fsk_regs) / 2; i++) wr(m[i][0], m[i][1]);
+    if (use_fsk) {
+        wr(0x10, FSK_PROF[prof].mdmcfg4);
+        wr(0x15, FSK_PROF[prof].deviatn);
+    }
     strobe(0x34);                           /* SRX */
 }
 
@@ -117,18 +133,21 @@ static bool probe(void)
     return part == 0x00 && ver != 0x00 && ver != 0xFF;
 }
 
-/* Real sensor packets start with a preamble (1010...) or are Manchester coded, so a run of equal-length edges exists;
- * receiver noise has random edge lengths. */
+/* Real sensor packets start with a preamble (1010...), so a run of equal periods exists; receiver noise has random
+ * edge lengths. A period = one edge + the next one (high + low): with a frequency offset the FSK demodulator makes
+ * highs longer and lows shorter (sensor on the bench: +135/-70 us), so single edges differ but their sum does not. */
 static bool has_run(uint32_t from, uint32_t to)
 {
     uint32_t run = 0;
     int ref = 0;
-    for (uint32_t i = from; i < to; i++) {
-        const int d = ring[i & (RING_N - 1)] & 0x7FFF;
-        if (d >= RUN_MIN_US && d <= RUN_MAX_US && ref && d * 5 >= ref * 4 && d * 4 <= ref * 5) {
-            if (++run >= RUN_EDGES) return true;
+    for (uint32_t i = from; i + 1 < to; i++) {
+        const int a = ring[i & (RING_N - 1)] & 0x7FFF, b = ring[(i + 1) & (RING_N - 1)] & 0x7FFF;
+        const bool ok = a >= RUN_MIN_US && a <= RUN_MAX_US && b >= RUN_MIN_US && b <= RUN_MAX_US;
+        const int p = a + b;
+        if (ok && ref && p * 5 >= ref * 4 && p * 4 <= ref * 5) {
+            if (++run >= RUN_PERIODS) return true;
         } else {
-            ref = d >= RUN_MIN_US && d <= RUN_MAX_US ? d : 0;
+            ref = ok ? p : 0;
             run = 1;
         }
     }
@@ -136,13 +155,14 @@ static bool has_run(uint32_t from, uint32_t to)
 }
 
 /* Prints a burst as signed microseconds: positive = GDO0 high, negative = low */
-static void print_burst(uint32_t from, uint32_t to, int peak)
+static void print_burst(uint32_t from, uint32_t to, int peak, int fe)
 {
     static uint16_t b[BURST_MAX];
     uint32_t n = to - from;
     if (n > BURST_MAX) n = BURST_MAX;
     for (uint32_t i = 0; i < n; i++) b[i] = ring[(from + i) & (RING_N - 1)];   /* copy before the slow print */
-    printf("RF %lld %s rssi=%d n=%u:", (long long)(esp_timer_get_time() / 1000), fsk ? "FSK" : "OOK", peak, (unsigned)n);
+    printf("RF %lld %s rssi=%d fe=%+d n=%u:", (long long)(esp_timer_get_time() / 1000), fsk ? "FSK" : "OOK", peak,
+           fe * 26000 / 16384, (unsigned)n);
     for (uint32_t i = 0; i < n; i++) printf(" %d", b[i] & 0x8000 ? b[i] & 0x7FFF : -(int)(b[i] & 0x7FFF));
     printf("\n");
 }
@@ -152,13 +172,14 @@ static void tpms_task(void *arg)
     int floor10 = rssi_dbm() * 10;          /* noise floor, 0.1 dB, slow average (starts at the first reading) */
     bool in_burst = false;
     uint32_t from = 0;
-    int peak = -200, quiet = 0;
+    int peak = -200, quiet = 0, fe = 0;      /* fe: FREQEST at the RSSI peak, 26 MHz / 2^14 = 1.59 kHz steps */
     while (run) {
         if (retune) {
             retune = false;
             configure(fsk);
             in_burst = false;
-            ESP_LOGI(TAG, "demodulator %s", fsk ? "2-FSK" : "OOK");
+            if (fsk) ESP_LOGI(TAG, "demodulator 2-FSK, profile %d: %s", prof, FSK_PROF[prof].name);
+            else ESP_LOGI(TAG, "demodulator OOK");
         }
         vTaskDelay(1);
         const int r = rssi_dbm();
@@ -168,16 +189,17 @@ static void tpms_task(void *arg)
                 in_burst = true;
                 from = head - (head < PRE_EDGES ? head : PRE_EDGES);
                 peak = r;
+                fe = (int8_t)status_reg(0x32);
                 quiet = 0;
             } else floor10 += (r * 10 - floor10) / 16;
             continue;
         }
-        if (r > peak) peak = r;
+        if (r > peak) { peak = r; fe = (int8_t)status_reg(0x32); }
         quiet = loud ? 0 : quiet + 1;
         const uint32_t n = head - from;
         if (quiet >= 3 || n >= BURST_MAX) {
             in_burst = false;
-            if (n >= BURST_MIN && (!filt || has_run(from, head))) print_burst(from, head, peak);
+            if (n >= BURST_MIN && (!filt || has_run(from, head))) print_burst(from, head, peak, fe);
             if (n >= BURST_MAX) floor10 += (r * 10 - floor10) / 4;   /* a carrier that never stops becomes floor */
         }
     }
@@ -214,12 +236,20 @@ void cc1101_tpms_toggle(void)
     run = task_up = true;
     xTaskCreate(tpms_task, "cc1101", 3072, NULL, 2, NULL);
     ESP_LOGI(TAG, "tpms rx on, 433.92 MHz %s ('M' switches)", fsk ? "2-FSK" : "OOK");
+    if (fsk) ESP_LOGI(TAG, "fsk profile %d: %s ('Y' cycles)", prof, FSK_PROF[prof].name);
 }
 
 void cc1101_tpms_filter(void)
 {
     filt = !filt;
     ESP_LOGI(TAG, "noise filter %s", filt ? "ON (bursts with a regular edge run only)" : "OFF (every burst)");
+}
+
+void cc1101_tpms_profile(void)
+{
+    prof = (prof + 1) % FSK_PROFS;
+    if (run && fsk) retune = true;
+    else ESP_LOGI(TAG, "fsk profile %d: %s", prof, FSK_PROF[prof].name);
 }
 
 void cc1101_tpms_mode(void)

@@ -2296,6 +2296,7 @@ void app_main(void)
                 else if (line[0] == 'R') cc1101_tpms_toggle();     /* TPMS receiver (tyre sensors), receive only */
                 else if (line[0] == 'M') cc1101_tpms_mode();
                 else if (line[0] == 'Q') cc1101_tpms_filter();
+                else if (line[0] == 'Y') cc1101_tpms_profile();
                 else if (line[0] == 'S') cruise_toggle();
                 else if (line[0] == 'K') ble_link_forget();         /* forget the paired phone */
                 else if (line[0] == '+') cruise_adjust(cc_step);
