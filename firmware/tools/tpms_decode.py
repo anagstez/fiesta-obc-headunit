@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
-"""Decode TPMS frames from an rf_rec.py log (OOK, Manchester, 104 us symbols; bench sensor, see CLAUDE.md).
+"""Decode TPMS frames from an rf_rec.py log: sensor ID, pressure, temperature (format: CLAUDE.md, CC1101 section).
 
-usage: tpms_decode.py LOG... [--min-rssi DBM]
-Each strong burst: edges -> symbols (1 or 2 x 104 us), the longest clean run, preamble 1010... stripped,
-Manchester '10' = 1, '01' = 0. Prints every distinct frame (sync 0x9653 + 72 bits) with its count and first time.
+usage: tpms_decode.py LOG... [--min-rssi DBM] [--frames] [--follow]
+  default   one line per change of a sensor's reading (wheel, ID, pressure, temperature, times seen)
+  --frames  every distinct raw frame instead (sync 0x9653 + 72 bits, hex) with its decoded values
+  --follow  keep reading the (last) log as rf_rec.py writes it: live readings during a test drive
+
+Signal: OOK, Manchester ('10' = 1, '01' = 0), 104 us symbols. Each strong burst: edges -> symbols (1 or 2 x 104 us),
+the longest clean run, preamble 1010... stripped. Frame layout = rtl_433 src/devices/tpms_gear_hive.c: its sync
+0x2594 sits 2 bits later than ours, so its 9-byte payload starts at our bit 14 (the last 2 bits of p[8] are lost).
 """
-import argparse, collections, re
+import argparse, collections, re, time
 
 T = 104
+WHEELS = {"054de2": "FR", "1249b1": "LR"}     # known sensors (CLAUDE.md); others print as "??"
+
 ap = argparse.ArgumentParser()
 ap.add_argument("logs", nargs="+")
 ap.add_argument("--min-rssi", type=int, default=-50)
+ap.add_argument("--frames", action="store_true")
+ap.add_argument("--follow", action="store_true")
 a = ap.parse_args()
 
 
 def frame(line):
+    """88 bits starting with our sync 1001011001010011, or None"""
     e = [int(x) for x in re.findall(r"-?\d+", line.split(":", 1)[1].split("$")[0])]
     s = ""
     for d in e:
@@ -34,14 +44,56 @@ def frame(line):
     return fr if len(fr) == 88 and "x" not in fr and fr.startswith("1001011001010011") else None
 
 
+def decode(fr):
+    """rtl_433 tpms_gear_hive: differential XOR seeded with 0x94"""
+    bits = fr[14:] + "00"
+    raw = [int(bits[i * 8:i * 8 + 8], 2) for i in range(9)]
+    p = [raw[0] ^ 0x94] + [raw[i] ^ raw[i - 1] for i in range(1, 9)]
+    cls = p[1] & 0x0F
+    kpa = ((p[5] - ((80 + cls * 64) & 0xFF) + 256) & 0xFF) * 6.25
+    if kpa > 1500:          # just below the zero of the scale (sensor off the valve): -6.25 kPa
+        kpa -= 1600
+    sid = f"{p[2]:02x}{p[3]:02x}{p[4]:02x}"
+    return dict(id=sid, wheel=WHEELS.get(sid, "??"), cls=cls, counter=((p[1] >> 4) << 8) | p[0], kpa=kpa,
+                temp=((p[7] >> 6) | ((p[6] & 3) << 2)) + 21, flags=p[7] & 0x3F)
+
+
+def fmt(v):
+    return (f"{v['wheel']} {v['id']}  {max(v['kpa'], 0) / 100:4.2f} bar ({v['kpa']:6.2f} kPa)  {v['temp']:2d} C"
+            f"  class {v['cls']:2d} flags {v['flags']:02x}")
+
+
+def lines(path):
+    with open(path) as f:
+        while True:
+            line = f.readline()
+            if line:
+                yield line
+            elif a.follow and path == a.logs[-1]:
+                time.sleep(0.3)
+            else:
+                return
+
+
 for path in a.logs:
+    print(path)
     seen = collections.OrderedDict()
-    for line in open(path):
+    last = {}
+    for line in lines(path):
         if " RF " not in line or int(re.search(r"rssi=(-?\d+)", line).group(1)) < a.min_rssi:
             continue
         fr = frame(line)
-        if fr:
-            seen.setdefault(fr, []).append(float(line.split()[0]))
-    print(path)
-    for fr, ts in seen.items():
-        print(f"  {len(ts):3d}x t={ts[0]:7.1f}s  {int(fr, 2):022x}  payload {fr[16:]}")
+        if not fr:
+            continue
+        t, v = float(line.split()[0]), decode(fr)
+        if a.frames:
+            if fr not in seen:
+                print(f"  t={t:7.1f}s  {int(fr, 2):022x}  {fmt(v)}", flush=True)
+            seen.setdefault(fr, []).append(t)
+            continue
+        key = (round(v["kpa"]), v["temp"])
+        if last.get(v["id"]) != key:
+            print(f"  t={t:7.1f}s  {fmt(v)}", flush=True)
+            last[v["id"]] = key
+    if a.frames:
+        print("  repeats: " + ", ".join(f"{int(fr, 2):022x} x{len(ts)}" for fr, ts in seen.items()))
