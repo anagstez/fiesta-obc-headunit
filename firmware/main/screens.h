@@ -97,7 +97,7 @@ static const param_cfg_t PARAMS[NPARAM] = {
     [P_DTC]         = { "DTC",        NO_LO, NO_HI, NO_LO, 0 },
 };
 
-enum { SK_DRIVE, SK_GRID, SK_GRAPH, SK_ECO, SK_FUEL };   /* SK_FUEL: analogue fuel gauge (fixed layout) */
+enum { SK_DRIVE, SK_GRID, SK_GRAPH, SK_ECO, SK_FUEL, SK_TPMS };   /* SK_FUEL: analogue fuel gauge, SK_TPMS: tyre pressures (fixed layouts) */
 
 typedef struct {
     const char *name;           /* for the log only */
@@ -112,6 +112,7 @@ static const screen_cfg_t SCREENS[] = {
     { "DRIVE", SK_DRIVE, 0, 0, 0, { 0 }, 0 },
     { "ECO", SK_ECO, 0, 0, 0, { 0 }, 0 },
     { "FUEL GAUGE", SK_FUEL, 0, 0, 0, { 0 }, 0 },
+    { "TPMS", SK_TPMS, 0, 0, 0, { 0 }, 0 },
     { "TRIP",   SK_GRID, 0, 4, 3, { P_TRIP_KM, P_TRIP_TIME, P_AVG, P_FUEL_L, P_L100, P_LEFT_L }, 0 },
     { "HEALTH", SK_GRID, 0, 4, 3, { P_VOLT, P_COOL, P_DTC, P_IAT, P_LTFT, P_FSYS }, 0 },
     { "ENG",    SK_GRID, 0, 4, 3, { P_RPM, P_MAP, P_LOAD, P_TIMING, P_STFT, P_GAS }, 0 },

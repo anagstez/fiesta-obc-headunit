@@ -8,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "freertos/portmacro.h"
 #include "cc1101.h"
 
 #define RING_N     2048      /* edge ring, power of two */
@@ -24,6 +25,12 @@ static int64_t last_edge;
 static volatile bool run, fsk = false, retune;   /* OOK by default: the sensor is ASK (see CLAUDE.md) */
 static bool task_up;
 static volatile bool filt = true;           /* print only bursts with a regular run of edges */
+static volatile bool raw_out;               /* 'R': print every burst ("RF ...") for tools/rf_rec.py */
+
+static const uint32_t IDS[TPMS_WHEELS] = TPMS_IDS;
+static const char *const WNAME[TPMS_WHEELS] = { "FL", "FR", "RL", "RR" };
+static tpms_wheel_t wheel[TPMS_WHEELS];
+static portMUX_TYPE wheel_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* 2-FSK demodulator presets, 'Y' cycles them (tuning to the sensor: deviation and channel bandwidth).
  * DEVIATN: f = 26 MHz / 2^17 * (8 + M) * 2^E; MDMCFG4 high nibble: BW = 26 MHz / (8 * (4 + M) * 2^E), low nibble = DRATE_E 8 */
@@ -154,18 +161,112 @@ static bool has_run(uint32_t from, uint32_t to)
     return false;
 }
 
+static uint16_t burst[BURST_MAX];             /* the last burst, copied out of the ring */
+
 /* Prints a burst as signed microseconds: positive = GDO0 high, negative = low */
-static void print_burst(uint32_t from, uint32_t to, int peak, int fe)
+static void print_burst(uint32_t n, int peak, int fe)
 {
-    static uint16_t b[BURST_MAX];
-    uint32_t n = to - from;
-    if (n > BURST_MAX) n = BURST_MAX;
-    for (uint32_t i = 0; i < n; i++) b[i] = ring[(from + i) & (RING_N - 1)];   /* copy before the slow print */
     printf("RF %lld %s rssi=%d fe=%+d n=%u:", (long long)(esp_timer_get_time() / 1000), fsk ? "FSK" : "OOK", peak,
            fe * 26000 / 16384, (unsigned)n);
-    for (uint32_t i = 0; i < n; i++) printf(" %d", b[i] & 0x8000 ? b[i] & 0x7FFF : -(int)(b[i] & 0x7FFF));
+    for (uint32_t i = 0; i < n; i++) printf(" %d", burst[i] & 0x8000 ? burst[i] & 0x7FFF : -(int)(burst[i] & 0x7FFF));
     printf("\n");
 }
+
+/* ---- frame decoder, the same steps as tools/tpms_decode.py (format: CLAUDE.md, CC1101 section) ----
+ * OOK, Manchester ('10' = 1, '01' = 0), 104 us symbols; 88 bits = our sync 0x9653 + 72 bits. rtl_433 tpms_gear_hive:
+ * payload = our bits 14.. (+ 2 lost bits), p[0] = raw[0] ^ 0x94, p[i] = raw[i] ^ raw[i-1]. */
+#define SYM_US 104
+#define FRAME_BITS 88
+
+static uint8_t sym[2 * BURST_MAX];           /* one entry per 104 us symbol: line level */
+static uint8_t man[2][BURST_MAX];            /* Manchester bits for both phases: 0, 1 or 2 = invalid pair */
+
+static bool frame_bits(uint32_t n, const uint8_t **bits)
+{
+    int m = 0, seg = 0, best = 0, best_len = 0;
+    for (uint32_t i = 0; i <= n; i++) {
+        const int d = i < n ? burst[i] & 0x7FFF : 0, k = (2 * d + SYM_US) / (2 * SYM_US);   /* round(d / 104) */
+        if (i < n && k >= 1 && k <= 2) {
+            for (int j = 0; j < k; j++) sym[m++] = burst[i] & 0x8000 ? 1 : 0;
+            continue;
+        }
+        if (m - seg > best_len) { best_len = m - seg; best = seg; }   /* longest run of clean symbols */
+        seg = m;
+    }
+    const uint8_t *d = sym + best;
+    int k = 0;
+    while (k + 2 <= best_len && d[k] == d[0] && d[k + 1] == d[1]) k += 2;   /* preamble 1010... */
+    d += k;
+    const int dl = best_len - k;
+    int bad[2] = { 0, 0 }, len[2] = { 0, 0 };
+    for (int off = 0; off < 2; off++)
+        for (int j = off; j < dl - 1; j += 2) {
+            const uint8_t v = d[j] == 1 && d[j + 1] == 0 ? 1 : d[j] == 0 && d[j + 1] == 1 ? 0 : 2;
+            man[off][len[off]++] = v;
+            bad[off] += v == 2;
+        }
+    const int o = bad[1] < bad[0];
+    uint8_t *b = man[o];
+    int i = 0;
+    while (i < len[o] && b[i] != 1) i++;
+    int fl = len[o] - i < FRAME_BITS ? len[o] - i : FRAME_BITS;
+    if (fl == FRAME_BITS - 1) { b[i + fl] = 1; fl++; }   /* last bit 1: its closing low merges into the silence */
+    if (fl != FRAME_BITS) return false;
+    static const uint8_t SYNC[16] = { 1,0,0,1, 0,1,1,0, 0,1,0,1, 0,0,1,1 };   /* 0x9653 */
+    for (int j = 0; j < FRAME_BITS; j++)
+        if (b[i + j] == 2 || (j < 16 && b[i + j] != SYNC[j])) return false;
+    *bits = b + i;
+    return true;
+}
+
+static void tpms_decode(uint32_t n)
+{
+    const uint8_t *f;
+    if (!frame_bits(n, &f)) return;
+    uint8_t raw[9], p[9];
+    for (int i = 0; i < 9; i++) {
+        raw[i] = 0;
+        for (int j = 0; j < 8; j++) {
+            const int k = 14 + i * 8 + j;
+            raw[i] = raw[i] << 1 | (k < FRAME_BITS ? f[k] : 0);
+        }
+        p[i] = i ? raw[i] ^ raw[i - 1] : raw[0] ^ 0x94;
+    }
+    if ((p[7] & 0x2F) != 0x26) return;      /* fixed bits seen in every frame of our sensors (bit 0x10 = pressure present) */
+    const uint32_t id = (uint32_t)p[2] << 16 | p[3] << 8 | p[4];
+    const int cls = p[1] & 0x0F;
+    /* zero of the scale: rtl_433 has base = (80 + class * 64) & 0xff; our class 10 sensor (RR) reads 0 bar only with
+     * base = (208 - 64 * class) & 0xff, which equals rtl_433's for odd classes (FR 1, RL 15, FL 1). Hypothesis, 3 sensors. */
+    const int pr = (p[5] - ((208 - 64 * cls) & 0xFF) + 256) & 0xFF;
+    const bool off = pr == 0xFF || !(p[7] & 0x10);
+    /* temperature: rtl_433 takes 4 bits (p[6] & 3, p[7] >> 6) + 21 and calls p[6] bits 5..2 fixed 0x08; ours change with the
+     * temperature (0x08 at 24 C on the bench, 0x07 at ~12 C in the car), so all 8 bits: 0x83 = 24 C on the TSD monitor */
+    const int kpa = off ? 0 : (pr * 25 + 2) / 4, temp = ((p[6] & 0x3F) << 2 | p[7] >> 6) - 107;
+    const int64_t now = esp_timer_get_time() / 1000;
+    int w = 0;
+    while (w < TPMS_WHEELS && IDS[w] != id) w++;
+    if (w == TPMS_WHEELS) {
+        ESP_LOGI(TAG, "TPMS ?? %06lx %d.%02d bar %d C class %d (unknown sensor)", (unsigned long)id, kpa / 100, kpa % 100, temp, cls);
+        return;
+    }
+    portENTER_CRITICAL(&wheel_mux);
+    const tpms_wheel_t was = wheel[w];
+    wheel[w] = (tpms_wheel_t){ .seen = true, .off = off, .kpa = kpa, .temp = temp, .ms = now };
+    portEXIT_CRITICAL(&wheel_mux);
+    if (!was.seen || was.off != off || was.kpa != kpa || was.temp != temp)
+        ESP_LOGI(TAG, "TPMS %s %06lx %d.%02d bar %d C%s", WNAME[w], (unsigned long)id, kpa / 100, kpa % 100, temp,
+                 off ? " (no pressure: off the valve)" : "");
+}
+
+tpms_wheel_t cc1101_tpms_wheel(int w)
+{
+    portENTER_CRITICAL(&wheel_mux);
+    const tpms_wheel_t r = wheel[w];
+    portEXIT_CRITICAL(&wheel_mux);
+    return r;
+}
+
+bool cc1101_tpms_running(void) { return run; }
 
 static void tpms_task(void *arg)
 {
@@ -199,7 +300,12 @@ static void tpms_task(void *arg)
         const uint32_t n = head - from;
         if (quiet >= 3 || n >= BURST_MAX) {
             in_burst = false;
-            if (n >= BURST_MIN && (!filt || has_run(from, head))) print_burst(from, head, peak, fe);
+            if (n >= BURST_MIN && (!filt || has_run(from, head))) {
+                const uint32_t c = n > BURST_MAX ? BURST_MAX : n;
+                for (uint32_t i = 0; i < c; i++) burst[i] = ring[(from + i) & (RING_N - 1)];   /* copy before the slow print */
+                tpms_decode(c);
+                if (raw_out) print_burst(c, peak, fe);
+            }
             if (n >= BURST_MAX) floor10 += (r * 10 - floor10) / 4;   /* a carrier that never stops becomes floor */
         }
     }
@@ -213,8 +319,14 @@ static void tpms_task(void *arg)
 
 void cc1101_tpms_toggle(void)
 {
-    if (run) { run = false; return; }
-    if (task_up) return;                    /* still stopping */
+    raw_out = !raw_out;
+    if (!run && !task_up) { cc1101_tpms_start(); if (!run) raw_out = false; }
+    if (run) ESP_LOGI(TAG, "%s", raw_out ? "tpms rx on, raw bursts printed" : "tpms raw output off (decoding goes on)");
+}
+
+void cc1101_tpms_start(void)
+{
+    if (run || task_up) return;
 
     const gpio_config_t out = { .pin_bit_mask = 1ULL << CC_PIN_SCK | 1ULL << CC_PIN_MOSI | 1ULL << CC_PIN_CS,
                                 .mode = GPIO_MODE_OUTPUT };

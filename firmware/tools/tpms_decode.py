@@ -13,11 +13,11 @@ the longest clean run, preamble 1010... stripped. Frame layout = rtl_433 src/dev
 import argparse, collections, re, time
 
 T = 104
-WHEELS = {"054de2": "FR", "1249b1": "LR"}     # known sensors (CLAUDE.md); others print as "??"
+WHEELS = {"054de2": "FR", "93693b": "RR", "1249b1": "RL", "054b6f": "FL"}     # known sensors (CLAUDE.md); others print as "??"
 
 ap = argparse.ArgumentParser()
 ap.add_argument("logs", nargs="+")
-ap.add_argument("--min-rssi", type=int, default=-50)
+ap.add_argument("--min-rssi", type=int, default=-200)   # off: on-valve frames in the car come at -50..-60 dBm; sync + Manchester + fixed bits reject noise
 ap.add_argument("--frames", action="store_true")
 ap.add_argument("--follow", action="store_true")
 a = ap.parse_args()
@@ -50,12 +50,15 @@ def decode(fr):
     raw = [int(bits[i * 8:i * 8 + 8], 2) for i in range(9)]
     p = [raw[0] ^ 0x94] + [raw[i] ^ raw[i - 1] for i in range(1, 9)]
     cls = p[1] & 0x0F
-    kpa = ((p[5] - ((80 + cls * 64) & 0xFF) + 256) & 0xFF) * 6.25
+    # rtl_433: base (80 + cls * 64) & 0xff; the class 10 sensor (RR) reads 0 bar only with (208 - 64 * cls) & 0xff,
+    # the same for odd classes (hypothesis, 3 sensors; main/cc1101.c uses it too)
+    kpa = ((p[5] - ((208 - 64 * cls) & 0xFF) + 256) & 0xFF) * 6.25
     if kpa > 1500:          # just below the zero of the scale (sensor off the valve): -6.25 kPa
         kpa -= 1600
     sid = f"{p[2]:02x}{p[3]:02x}{p[4]:02x}"
     return dict(id=sid, wheel=WHEELS.get(sid, "??"), cls=cls, counter=((p[1] >> 4) << 8) | p[0], kpa=kpa,
-                temp=((p[7] >> 6) | ((p[6] & 3) << 2)) + 21, flags=p[7] & 0x3F)
+                temp=(((p[6] & 0x3F) << 2) | (p[7] >> 6)) - 107,   # rtl_433: 4 bits + 21; p[6] bits 5..2 are not fixed here
+                flags=p[7] & 0x3F)
 
 
 def fmt(v):

@@ -203,6 +203,7 @@ const DEFAULTS = {
     { name: 'DRIVE', kind: 'DRIVE', cols: 0, rows: 0, scale: 0, items: [] },
     { name: 'ECO', kind: 'ECO', cols: 0, rows: 0, scale: 0, items: [] },
     { name: 'FUEL GAUGE', kind: 'FUEL', cols: 0, rows: 0, scale: 0, items: [] },
+    { name: 'TPMS', kind: 'TPMS', cols: 0, rows: 0, scale: 0, items: [] },
     { name: 'TRIP', kind: 'GRID', cols: 0, rows: 4, scale: 3, items: ['TRIP_KM', 'TRIP_TIME', 'AVG', 'FUEL_L', 'L100', 'LEFT_L'] },
     { name: 'HEALTH', kind: 'GRID', cols: 0, rows: 4, scale: 3, items: ['VOLT', 'COOL', 'DTC', 'IAT', 'LTFT', 'FSYS'] },
     { name: 'ENG', kind: 'GRID', cols: 0, rows: 4, scale: 3, items: ['RPM', 'MAP', 'LOAD', 'TIMING', 'STFT', 'GAS'] },
@@ -299,6 +300,7 @@ function drawScreen(canvas, s) {
     ctext(ctx, CX, 114, 1, COLORS.GRAY, 'RPM ARC  SPEED  CHIPS');
   } else if (s.kind === 'ECO') drawEco(ctx);
   else if (s.kind === 'FUEL') drawFuel(ctx);
+  else if (s.kind === 'TPMS') drawTpms(ctx);
   else if (s.kind === 'GRAPH') drawGraph(ctx, s);
   else drawGrid(ctx, s);
   ctx.restore();
@@ -334,6 +336,16 @@ function drawEco(ctx) {
     ctext(ctx, CX + dx, 154, 1, COLORS.GRAY, l); ctext(ctx, CX + dx, 166, 2, COLORS.WHITE, v);
   });
   ctext(ctx, CX, 220, 1, COLORS.WHITE, 'FORD');
+}
+
+/* TPMS: static preview of draw_tpms() (the firmware's demo values: FL 2.3, FR 2.4, RL 1.7 low, RR off the valve) */
+function drawTpms(ctx) {
+  ctext(ctx, CX, 20, 2, COLORS.WHITE, 'TPMS');
+  [['FL', '2.3', COLORS.WHITE], ['FR', '2.4', COLORS.WHITE], ['RL', '1.7', COLORS.AMBER], ['RR', '0.0', COLORS.RED]].forEach(([n, v, c], w) => {
+    const left = !(w & 1), rear = w >= 2, x = left ? 62 : 178, y = rear ? 128 : 48;
+    ctext(ctx, x, y, 2, COLORS.GRAY, n); ctext(ctx, x, y + 20, 4, c, v); ctext(ctx, x, y + 54, 2, COLORS.WHITE, `${12 + w}C`);
+  });
+  ctext(ctx, CX, 206, 1, COLORS.GRAY, 'BAR');
 }
 
 /* FUEL GAUGE: static preview of draw_fuel() at 83 % (37.3 of 45 L): tachometer-style 16-segment 270 degree arc, marks at E, 1/2, F */
@@ -514,7 +526,7 @@ static const param_cfg_t PARAMS[NPARAM] = {`);
   });
   out.push(`};
 
-enum { SK_DRIVE, SK_GRID, SK_GRAPH, SK_ECO, SK_FUEL };   /* SK_FUEL: analogue fuel gauge (fixed layout) */
+enum { SK_DRIVE, SK_GRID, SK_GRAPH, SK_ECO, SK_FUEL, SK_TPMS };   /* SK_FUEL: analogue fuel gauge, SK_TPMS: tyre pressures (fixed layouts) */
 
 typedef struct {
     const char *name;           /* for the log only */
@@ -530,6 +542,7 @@ static const screen_cfg_t SCREENS[] = {`);
     if (s.kind === 'DRIVE') { out.push(`    { "${s.name}", SK_DRIVE, 0, 0, 0, { 0 }, 0 },`); return; }
     if (s.kind === 'ECO') { out.push(`    { "${s.name}", SK_ECO, 0, 0, 0, { 0 }, 0 },`); return; }
     if (s.kind === 'FUEL') { out.push(`    { "${s.name}", SK_FUEL, 0, 0, 0, { 0 }, 0 },`); return; }
+    if (s.kind === 'TPMS') { out.push(`    { "${s.name}", SK_TPMS, 0, 0, 0, { 0 }, 0 },`); return; }
     if (s.kind === 'GRAPH') { out.push(`    { ${pad('"' + s.name + '",', 10)} SK_GRAPH, 0, 0, 0, { ${graphIds(s).map(i => 'P_' + i).join(', ') || 0} }, ${s.span || 0} },`); return; }
     let n = s.items.length;
     while (n && !s.items[n - 1]) n--;
@@ -547,13 +560,14 @@ function importH(text) {
     params[m[1]] = [m[2], lim2(m[3]), lim2(m[4]), lim2(m[5]), lim2(m[6])];
   }
   const tail = text.slice(Math.max(0, text.indexOf('SCREENS[]')));
-  for (const m of tail.matchAll(/\{\s*"([^"]*)"\s*,\s*SK_(DRIVE|GRID|GRAPH|ECO|FUEL)(?:\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\{([^}]*)\}(?:\s*,\s*(\d+))?)?/g)) {
+  for (const m of tail.matchAll(/\{\s*"([^"]*)"\s*,\s*SK_(DRIVE|GRID|GRAPH|ECO|FUEL|TPMS)(?:\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\{([^}]*)\}(?:\s*,\s*(\d+))?)?/g)) {
     if (m[2] === 'GRAPH') {
       const its = (m[6] || '').split(',').map(t => t.trim().replace(/^P_/, '')).map(t => PID[t] ? t : null).slice(0, 3);
       screens.push({ name: m[1], kind: 'GRAPH', cols: 0, rows: 0, scale: 0, span: +(m[7] || 0), items: its });
       continue;
     }
     if (m[2] === 'FUEL') { screens.push({ name: m[1], kind: 'FUEL', cols: 0, rows: 0, scale: 0, items: [] }); continue; }
+    if (m[2] === 'TPMS') { screens.push({ name: m[1], kind: 'TPMS', cols: 0, rows: 0, scale: 0, items: [] }); continue; }
     if (m[2] === 'ECO') { screens.push({ name: m[1], kind: 'ECO', cols: 0, rows: 0, scale: 0, items: [] }); continue; }
     if (m[2] === 'DRIVE') { screens.push({ name: m[1], kind: 'DRIVE', cols: 0, rows: 0, scale: 0, items: [] }); continue; }
     const items = (m[6] || '').split(',').map(t => t.trim().replace(/^P_/, '')).map(t => PID[t] ? t : null);
@@ -598,6 +612,10 @@ function renderEditor() {
   const cp = $('cellProps'); cp.replaceChildren();
   if (s.kind === 'ECO') {
     props.append(el('span', { className: 'hint', textContent: 'ECO — помічник водія з фіксованим макетом (передача, підказка перемикання, миттєва витрата); пороги в eco.h.' }));
+    return;
+  }
+  if (s.kind === 'TPMS') {
+    props.append(el('span', { className: 'hint', textContent: 'TPMS — тиск і температура 4 датчиків шин (CC1101) з фіксованим макетом; ID датчиків — TPMS_IDS у cc1101.h, пороги — TPMS_* у main.c.' }));
     return;
   }
   if (s.kind === 'FUEL') {

@@ -51,11 +51,11 @@ def cmd(c, wait_for):
 
 
 if a.fsk or a.prof or a.sweep:
-    cmd(b"M", "next start")                      # receiver is off now: M only flips the modulation for the next start
+    cmd(b"M", "demodulator")                     # the receiver runs from boot: M retunes it at once
 if a.raw:
     cmd(b"Q", "noise filter")                    # firmware default is ON, this switches it OFF
 for _ in range(a.prof):
-    cmd(b"Y", "fsk profile")                     # receiver is off: only moves the preset used at the start
+    cmd(b"Y", "profile")                         # next 2-FSK preset, applied at once
 if "tpms rx on" not in cmd(b"R", "tpms rx on"):
     sys.exit("CC1101 TPMS receiver did not start: check the module wiring (see README, no 'VERSION=0x14' in the log)")
 
@@ -78,5 +78,5 @@ try:
             print(f"{time.time() - t0:7.1f}s  {line}")
 except KeyboardInterrupt:
     pass
-cmd(b"R", None)                                  # leave the receiver off
+cmd(b"R", None)                                  # raw output off again (the receiver keeps decoding for the screen)
 print(f"{n} bursts -> {path}")

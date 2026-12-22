@@ -34,6 +34,7 @@
 #include "eco.h"
 #include "service.h"
 #include "cc1101.h"
+#include "esp_timer.h"
 #include "ble_link.h"
 
 #define ICON_W 76
@@ -773,7 +774,8 @@ static int gspan(int scr)
 static uint16_t screen_pid_mask(int scr)
 {
     uint16_t m = 0;
-    if (scr < 0 || scr >= SCREEN_COUNT || SCREENS[scr].kind == SK_DRIVE || SCREENS[scr].kind == SK_ECO || SCREENS[scr].kind == SK_FUEL) return 0;
+    if (scr < 0 || scr >= SCREEN_COUNT || SCREENS[scr].kind == SK_DRIVE || SCREENS[scr].kind == SK_ECO || SCREENS[scr].kind == SK_FUEL
+        || SCREENS[scr].kind == SK_TPMS) return 0;
     const int n = SCREENS[scr].kind == SK_GRAPH ? GSER : 6;
     for (int k = 0; k < n; k++) {
         switch (SCREENS[scr].kind == SK_GRAPH ? gitem(scr, k) : SCREENS[scr].item[k]) {
@@ -1175,6 +1177,47 @@ static void draw_fuel(void)                  /* tachometer-style 270 deg segment
     if (!car_live) ctext(LCD_CX, 18, 1, RED, "NO CAN");
 }
 
+/* ---- tyre pressures (SK_TPMS): the 4 sensors of cc1101.h, one per quarter of the screen ---- */
+#define TPMS_LOW_KPA    180                  /* amber below (Fiesta Mk5 spec is about 2.1..2.3 bar) */
+#define TPMS_ALARM_KPA  150                  /* red below, and "off the valve" */
+#define TPMS_HIGH_KPA   300                  /* amber above */
+#define TPMS_STALE_MS   (30 * 60 * 1000)     /* grey after this long without a frame (parked sensors go quiet) */
+
+static void draw_tpms(void)
+{
+    static const char *const NAME[TPMS_WHEELS] = { "FL", "FR", "RL", "RR" };
+    const int64_t now = esp_timer_get_time() / 1000;
+    const int cx = LCD_CX;
+    ctext(cx, 20, 2, WHITE, "TPMS");
+
+    for (int w = 0; w < TPMS_WHEELS; w++) {
+        tpms_wheel_t t = cc1101_tpms_wheel(w);
+        if (demo_on) {                                                         /* screenshots without sensors: normal, normal, low, off */
+            static const int KPA[TPMS_WHEELS] = { 231, 238, 169, 0 };
+            t = (tpms_wheel_t){ .seen = true, .off = w == TPMS_RR, .kpa = KPA[w], .temp = 12 + w, .ms = now };
+        }
+        const bool left = !(w & 1), rear = w >= TPMS_RL;
+        const bool stale = t.seen && now - t.ms > TPMS_STALE_MS;
+        uint16_t c = GRAY;
+        if (t.seen && !stale)
+            c = t.off || t.kpa < TPMS_ALARM_KPA ? RED : t.kpa < TPMS_LOW_KPA || t.kpa > TPMS_HIGH_KPA ? AMBER : OK_C;
+
+        const int x = left ? 62 : LCD_W - 62, y = rear ? 128 : 48;
+        char b[24] = "--";
+        if (t.seen) {
+            const int bar10 = (t.kpa + 5) / 10;                                /* 0.1 bar, like the TSD monitor */
+            snprintf(b, sizeof(b), "%d.%d", bar10 / 10, bar10 % 10);
+        }
+        ctext(x, y, 2, GRAY, NAME[w]);
+        ctext(x, y + 20, 4, t.seen ? c : GRAY, b);
+        if (t.seen) {
+            snprintf(b, sizeof(b), "%dC", t.temp);
+            ctext(x, y + 54, 2, stale ? GRAY : WHITE, b);
+        }
+    }
+    ctext(cx, 206, 1, cc1101_tpms_running() ? GRAY : RED, cc1101_tpms_running() ? "BAR" : "NO RX MODULE");
+}
+
 static void draw_eco(void)
 {
     enum { A_NONE, A_OK, A_UP, A_DOWN, A_COAST, A_EASY, A_SLOW, A_IDLE, A_OFF, A_CLUTCH } adv = A_NONE;
@@ -1347,6 +1390,7 @@ static void render(void)
     else if (SCREENS[screen].kind == SK_GRAPH)    draw_graph(screen);
     else if (SCREENS[screen].kind == SK_ECO)      draw_eco();
     else if (SCREENS[screen].kind == SK_FUEL)     draw_fuel();
+    else if (SCREENS[screen].kind == SK_TPMS)     draw_tpms();
     else                                          draw_drive();
 
     if (screen != SCR_MENU && screen != SCR_DTC && screen != SCR_SERVICE && btn_held_ms >= DTC_MS) {   /* what releasing now does */
@@ -2241,6 +2285,7 @@ void app_main(void)
                           .pull_up_en = GPIO_PULLUP_ENABLE };
     ESP_ERROR_CHECK(gpio_config(&btn));
     enc_init();
+    cc1101_tpms_start();                                 /* tyre sensors for the TPMS screen; without a module only an error in the log */
 
     usb_serial_jtag_driver_config_t usb_cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_cfg));
