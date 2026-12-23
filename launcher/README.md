@@ -40,13 +40,15 @@
 
 ## Зв'язок ESP32 з телефоном
 
-ESP32 підключений до мото по USB-OTG і 4 рази на секунду друкує рядок:
+ESP32 підключається до мото по USB-OTG або по Bluetooth LE (пристрій `Fiesta OBC`, Nordic UART service) і 4 рази на секунду шле рядок:
 
 ```
 $T,live,speed,rpm,cool,volt10,gas,flow10,doors,locked,brake,reverse,left10,dtc,mil,arrows,lights*XX
 ```
 
 `XX` це XOR байтів між `$` і `*` (hex). Двері: FL `0x80`, FR `0x40`, RL `0x20`, RR `0x10`, багажник `0x08`. Поворотники (`arrows`): ліво `0x20`, право `0x40`. Світло (`lights`): габарити `0x80`, дальнє `0x40`, ручник `0x10`. Дані вважаються свіжими 2,5 с. Старі кадри без двох останніх полів лаунчер теж розуміє.
+
+По BLE перший спарений телефон стає власником, інші плата від'єднує. Щоб спарити інший телефон, надішли платі по USB команду `K` і видали стару пару в налаштуваннях Bluetooth.
 
 ### Перевірка без авто
 
@@ -74,7 +76,7 @@ mkdir -p module/key && openssl req -x509 -newkey rsa:2048 -nodes -days 9999 \
 bash module/build.sh                      # збирає модуль, ставить через Magisk, перезавантажує
 
 # прошивка ESP32-S3
-cd esp32 && idf.py -p /dev/cu.usbmodemXXXX flash
+cd ../firmware && idf.py -p /dev/cu.usbmodemXXXX flash
 ```
 
 Після першої інсталяції лаунчера потрібні дозволи, які видаються через `adb`:

@@ -17,7 +17,8 @@ enum { TPMS_FL, TPMS_FR, TPMS_RL, TPMS_RR, TPMS_WHEELS };
 #define TPMS_IDS { 0x054b6f, 0x054de2, 0x1249b1, 0x93693b }
 
 typedef struct {
-    bool seen;          /* a frame from this sensor arrived since boot */
+    bool seen;          /* there is a reading: received since boot or restored from NVS */
+    bool restored;      /* the reading is from before the last restart, its age is unknown */
     bool off;           /* the sensor reports no pressure (off the valve / flat) */
     int kpa;            /* gauge pressure, kPa (6.25 kPa steps) */
     int temp;           /* degC */
@@ -31,6 +32,10 @@ void cc1101_tpms_start(void);
 bool cc1101_tpms_running(void);
 /* last reading of wheel w (TPMS_FL..TPMS_RR) */
 tpms_wheel_t cc1101_tpms_wheel(int w);
+/* The sensors transmit only when the pressure changes, so the last readings are kept in NVS (obc/tpms).
+ * restore: once at boot after nvs_flash_init(); save_step: from the main loop, writes only when something changed. */
+void cc1101_tpms_restore(void);
+void cc1101_tpms_save_step(void);
 /* 'R': raw burst output on/off ("RF ..." lines for tools/rf_rec.py); starts the receiver if it is not running.
  * Decoded readings are logged ("TPMS FR 054de2 2.30 bar 24 C") whenever they change, raw output or not. */
 void cc1101_tpms_toggle(void);

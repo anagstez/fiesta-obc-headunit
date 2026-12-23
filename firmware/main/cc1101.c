@@ -8,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/portmacro.h"
 #include "cc1101.h"
 
@@ -264,6 +265,58 @@ tpms_wheel_t cc1101_tpms_wheel(int w)
     const tpms_wheel_t r = wheel[w];
     portEXIT_CRITICAL(&wheel_mux);
     return r;
+}
+
+/* ---- last readings in NVS: the sensors are silent until the pressure changes, a restart must not lose them ---- */
+#define SAVE_CHECK_MS  1000
+#define SAVE_TEMP_MS   60000                /* a change of the temperature alone is written at most this often (flash wear) */
+typedef struct { uint32_t id; int16_t kpa, temp; uint8_t seen, off, pad[2]; } tpms_nvs_t;
+static tpms_nvs_t stored[TPMS_WHEELS];      /* what NVS holds now */
+
+void cc1101_tpms_restore(void)
+{
+    nvs_handle_t h;
+    tpms_nvs_t s[TPMS_WHEELS];
+    size_t len = sizeof(s);
+    if (nvs_open("obc", NVS_READONLY, &h) != ESP_OK) return;
+    const esp_err_t err = nvs_get_blob(h, "tpms", s, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len != sizeof(s)) return;
+    memcpy(stored, s, sizeof(stored));
+    for (int w = 0; w < TPMS_WHEELS; w++) {
+        if (!s[w].seen || s[w].id != IDS[w]) continue;      /* the sensor of this wheel was replaced */
+        portENTER_CRITICAL(&wheel_mux);
+        if (!wheel[w].seen)                                 /* the receiver already runs: a new frame wins */
+            wheel[w] = (tpms_wheel_t){ .seen = true, .restored = true, .off = s[w].off, .kpa = s[w].kpa, .temp = s[w].temp };
+        portEXIT_CRITICAL(&wheel_mux);
+        ESP_LOGI(TAG, "TPMS %s restored: %d.%02d bar %d C%s", WNAME[w], s[w].kpa / 100, s[w].kpa % 100, s[w].temp, s[w].off ? " (no pressure)" : "");
+    }
+}
+
+void cc1101_tpms_save_step(void)
+{
+    static int64_t checked, written;
+    const int64_t now = esp_timer_get_time() / 1000;
+    if (now - checked < SAVE_CHECK_MS) return;
+    checked = now;
+    tpms_nvs_t s[TPMS_WHEELS] = { 0 };
+    bool pressure = false, temp = false;
+    for (int w = 0; w < TPMS_WHEELS; w++) {
+        const tpms_wheel_t t = cc1101_tpms_wheel(w);
+        if (!t.seen) continue;                              /* seen = 0: nothing to restore */
+        s[w] = (tpms_nvs_t){ .id = IDS[w], .kpa = (int16_t)t.kpa, .temp = (int16_t)t.temp, .seen = 1, .off = t.off };
+        if (!stored[w].seen || stored[w].id != s[w].id || stored[w].kpa != s[w].kpa || stored[w].off != s[w].off) pressure = true;
+        else if (stored[w].temp != s[w].temp) temp = true;
+    }
+    if (!pressure && !(temp && now - written >= SAVE_TEMP_MS)) return;
+    written = now;
+    nvs_handle_t h;
+    if (nvs_open("obc", NVS_READWRITE, &h) != ESP_OK) return;
+    esp_err_t err = nvs_set_blob(h, "tpms", s, sizeof(s));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) memcpy(stored, s, sizeof(stored));
+    else ESP_LOGW(TAG, "TPMS save failed: %s", esp_err_to_name(err));
 }
 
 bool cc1101_tpms_running(void) { return run; }

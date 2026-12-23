@@ -13,7 +13,7 @@ for _ in range(4):                               # the USB FIFO sometimes drops 
     s.reset_input_buffer()
     s.write(b"F\n")
     rows, started, t = [], False, time.time()
-    while time.time() - t < 20:
+    while time.time() - t < 40:                  # ~231 KB over the 115200 baud UART console take a bit more than 20 s
         line = s.readline().decode(errors="replace").strip()
         if line.startswith("FBBEGIN"):
             started, rows = True, []
@@ -21,7 +21,10 @@ for _ in range(4):                               # the USB FIFO sometimes drops 
             break
         elif started:
             rows.append(line)
-    raw = bytes.fromhex("".join(rows))
+    try:
+        raw = bytes.fromhex("".join(rows))
+    except ValueError:                           # dropped or foreign characters: retry too
+        continue
     if len(raw) == W * H * 2:
         break
 else:

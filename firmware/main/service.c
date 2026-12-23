@@ -2,6 +2,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -31,9 +32,12 @@ static bool wifi_up(void)
     if (!wifi_ready) {
         esp_netif_init();
         esp_event_loop_create_default();         /* ESP_ERR_INVALID_STATE when it exists already: fine */
-        ap_netif = esp_netif_create_default_wifi_ap();
+        if (!ap_netif) ap_netif = esp_netif_create_default_wifi_ap();   /* once: a second call asserts (retry after a failed esp_wifi_init) */
+        ESP_LOGI(TAG, "free internal heap before WiFi: %u, largest block %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         wifi_init_config_t ic = WIFI_INIT_CONFIG_DEFAULT();
-        if (esp_wifi_init(&ic) != ESP_OK) { ESP_LOGE(TAG, "esp_wifi_init failed"); return false; }
+        const esp_err_t err = esp_wifi_init(&ic);
+        if (err != ESP_OK) { ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(err)); return false; }
         esp_wifi_set_storage(WIFI_STORAGE_RAM);
         wifi_ready = true;
         esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_ev, NULL);

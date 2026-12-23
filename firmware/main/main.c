@@ -1,8 +1,9 @@
 /*
- * ST7789P3 2.25" 76x284 on ESP32-S3 — Ford Fiesta MK5 on-board computer, landscape 284x76
- *  data: MS-CAN (125 kbit/s) via the on-chip TWAI controller in listen-only mode (transmits only for a manual 'G' GEM read),
+ * GC9A01 1.28" round 240x240 on ESP32-S3 — Ford Fiesta MK5 on-board computer
+ *  data: MS-CAN (125 kbit/s) via the on-chip TWAI controller in listen-only mode (transmits only for the manual GEM commands G/W/E and in SERVICE);
+*        HS-CAN (500 kbit/s) via MCP2515: read-only OBD requests,
  *        IDs/bytes from github.com/roncapat/Ford-Fiesta-MK5-MS-CAN-bus; shows NO CAN without frames
- *  screens: DRIVE (rpm/speed/gauges/indicators), TRIP (6 trip stats), FUEL (fuel + volt); BOOT button (GPIO0), encoder (HW-040) or "N" over USB = next
+ *  screens: see screens.h; encoder (HW-040), BOOT button (GPIO0) or keys over USB/UART
  */
 #include <math.h>
 #include <stdio.h>
@@ -159,6 +160,7 @@ static volatile bool svc_on, hs_ok;
 static volatile int svc_bus;                 /* 0 = HS-CAN (MCP2515, 500k), 1 = MS-CAN (TWAI, 125k), 2 = AUTO: both, a module is found by its answer */
 static uint8_t svc_route[0x800];             /* AUTO: per request ID, 1 + the bus its module answered on (0 = unknown, ask both) */
 static volatile uint32_t svc_fid, svc_fmask; /* a received frame is queued when (id & svc_fmask) == svc_fid */
+static volatile bool gem_busy;               /* gem_task() owns the TWAI node */
 static bool svc_enter(void);
 static void draw_service(void);
 static void svc_exit(void);
@@ -902,7 +904,7 @@ static void draw_graph1(int idx)
     ctext(LCD_CX, 34, 1, GRAY, PARAMS[id].label);
     ctext(LCD_CX, 48, scale, lvl == 2 ? RED : lvl == 1 ? AMBER : WHITE, b);
     char sp[12];
-    snprintf(sp, sizeof(sp), "%ds", gspan(idx));
+    snprintf(sp, sizeof(sp), "%dS", gspan(idx));
     ctext(LCD_CX, py0 + ph + 6, 1, GRAY, sp);
 
     int lo = INT_MAX, hi = INT_MIN;                          /* range of the window */
@@ -990,7 +992,7 @@ static void draw_graph_multi(int idx, int n)
         }
     }
     char sp[12];
-    snprintf(sp, sizeof(sp), "%ds", gspan(idx));
+    snprintf(sp, sizeof(sp), "%dS", gspan(idx));
     ctext(LCD_CX, py0 + ph + 6, 1, GRAY, sp);
     if (!car_live) ctext(LCD_CX, 18, 1, RED, "NO CAN");
 }
@@ -1181,7 +1183,7 @@ static void draw_fuel(void)                  /* tachometer-style 270 deg segment
 #define TPMS_LOW_KPA    180                  /* amber below (Fiesta Mk5 spec is about 2.1..2.3 bar) */
 #define TPMS_ALARM_KPA  150                  /* red below, and "off the valve" */
 #define TPMS_HIGH_KPA   300                  /* amber above */
-#define TPMS_STALE_MS   (30 * 60 * 1000)     /* grey after this long without a frame (parked sensors go quiet) */
+#define TPMS_STALE_MS   (30 * 60 * 1000)     /* temperature grey after this long without a frame, or restored after a restart */
 
 static void draw_tpms(void)
 {
@@ -1197,9 +1199,9 @@ static void draw_tpms(void)
             t = (tpms_wheel_t){ .seen = true, .off = w == TPMS_RR, .kpa = KPA[w], .temp = 12 + w, .ms = now };
         }
         const bool left = !(w & 1), rear = w >= TPMS_RL;
-        const bool stale = t.seen && now - t.ms > TPMS_STALE_MS;
+        const bool stale = t.seen && (t.restored || now - t.ms > TPMS_STALE_MS);
         uint16_t c = GRAY;
-        if (t.seen && !stale)
+        if (t.seen)                                                            /* no frame = the pressure did not change: keep its colour */
             c = t.off || t.kpa < TPMS_ALARM_KPA ? RED : t.kpa < TPMS_LOW_KPA || t.kpa > TPMS_HIGH_KPA ? AMBER : OK_C;
 
         const int x = left ? 62 : LCD_W - 62, y = rear ? 128 : 48;
@@ -1307,6 +1309,7 @@ static volatile int dtc_state = DTC_IDLE;
 static uint16_t dtc_raw[24];                         /* raw 2-byte codes as sent by the PCM */
 static volatile int dtc_n;
 static TickType_t dtc_t_start;                       /* when the read was started, for the give-up timeout */
+#define DTC_ROWS 6                                   /* rows of the list on the screen */
 static int dtc_top;                                  /* first visible row */
 static volatile uint32_t btn_held_ms;                /* how long the button has been held now (0 = not pressed), for the on-screen hint */
 
@@ -1339,7 +1342,7 @@ static void draw_dtc(void)
     ctext(LCD_CX, 26, 1, dtc_state == DTC_FAIL || dtc_state == DTC_NOCAN ? RED : WHITE, t);
     fill_rect(LCD_CX - 70, 38, 140, 1, DIM);
     if (dtc_state == DTC_DONE && dtc_n == 0) ctext(LCD_CX, 100, 2, WHITE, "NO FAULTS");
-    const int rows = 6;
+    const int rows = DTC_ROWS;
     for (int r = 0; r < rows && dtc_state == DTC_DONE; r++) {
         const int i = dtc_top + r;
         if (i >= dtc_n) break;
@@ -1440,11 +1443,13 @@ static void demo_gen(uint32_t dt_ms)
 
 static void demo_toggle(void)
 {
+    if (gem_busy || svc_on) { ESP_LOGW(TAG, "demo refused: GEM request or SERVICE is running"); return; }
     demo_on = !demo_on;
     demo_t = 0;
     if (!demo_on) {                                      /* leave nothing of the fake drive behind */
         for (int i = 0; i < NQ; i++) obd.ts[i] = 0;
         trip_m = 0; trip_ms = 0; max_speed = 0; max_rpm = 0; trip_fuel = 0;
+        car = (car_t){ .flow10 = -1 };                   /* no fake speed 0 / handbrake for the GEM and SERVICE checks */
     }
     ESP_LOGI(TAG, "demo %s", demo_on ? "ON (synthetic drive, 50 s cycle)" : "OFF");
 }
@@ -1682,7 +1687,7 @@ static void draw_menu(void)
         else if (i == MI_BRIGHT) snprintf(v, sizeof(v), "%d%%", bright);
         else if (i == MI_AUTOLOCK) snprintf(v, sizeof(v), "%s", al_on ? "ON" : "OFF");
         else if (i == MI_GRAPH_PARAM) snprintf(v, sizeof(v), "%s", graph_first() < 0 ? "-" : g_param ? PARAMS[g_param].label : "CFG");
-        else if (i == MI_GRAPH_SPAN) { if (graph_first() < 0) snprintf(v, sizeof(v), "-"); else if (g_span) snprintf(v, sizeof(v), "%ds", g_span); else snprintf(v, sizeof(v), "CFG"); }
+        else if (i == MI_GRAPH_SPAN) { if (graph_first() < 0) snprintf(v, sizeof(v), "-"); else if (g_span) snprintf(v, sizeof(v), "%dS", g_span); else snprintf(v, sizeof(v), "CFG"); }
         else if (i == MI_FUEL_CAL) snprintf(v, sizeof(v), "%d.%03d", fuel_ul / 1000, fuel_ul % 1000);
         else if (i == MI_TANK) { const int t10 = (int)(tank_cnt * fuel_ul * 1e-5f); snprintf(v, sizeof(v), "%d.%d", t10 / 10, t10 % 10); }
         else if (i == MI_DUMP) snprintf(v, sizeof(v), "%s", dump_on ? "ON" : "OFF");
@@ -1776,8 +1781,6 @@ static void hs_task(void *arg)
     mcp_frame_t f;
     /* OBD-II Mode 01 read-only polling (functional request 0x7DF, PCM answers 0x7E8), non-stop while CAN is alive:
        the PIDs of every configured screen (so graphs keep recording), those of the screen shown asked every other request */
-    uint16_t all = 0;
-    for (int i = 0; i < SCREEN_COUNT; i++) all |= screen_pid_mask(i);
     size_t pid_i = 0, bg_i = 0;
     bool turn_shown = true;
     uint8_t tp[64];                                      /* Mode 03 payload after the 0x43 byte (ISO-TP reassembly) */
@@ -1802,6 +1805,8 @@ static void hs_task(void *arg)
             ESP_LOGW(TAG, "DTC: no answer");
         }
         const uint16_t shown = screen_pid_mask(screen);
+        uint16_t all = 0;                                /* every time: the menu (GR PARAM) can change what a graph records */
+        for (int i = 0; i < SCREEN_COUNT; i++) all |= screen_pid_mask(i);
         if (all && car_live && !svc_on && dtc_state != DTC_REQ && dtc_state != DTC_WAIT && (int32_t)(tn - next_req) >= 0) {
             const uint16_t mask = (turn_shown && shown) ? shown : all;
             size_t *idx = (turn_shown && shown) ? &pid_i : &bg_i;
@@ -2040,6 +2045,8 @@ static void svc_bus_close(void)
 static bool svc_enter(void)
 {
     if (svc_on) return true;
+    if (demo_on) { ESP_LOGW(TAG, "SERVICE refused: switch the demo off first"); return false; }
+    if (gem_busy) { ESP_LOGW(TAG, "SERVICE refused: a GEM request is running"); return false; }
     if (car_live && car.speed != 0) { ESP_LOGW(TAG, "SERVICE refused: the car must stand still"); return false; }
     if (!svc_rxq) { svc_rxq = xQueueCreate(64, sizeof(svc_frame_t)); svc_txq = xQueueCreate(16, sizeof(svc_frame_t)); }
     svc_io_filter(0x7E8, 0x7F8);
@@ -2060,8 +2067,6 @@ static void svc_exit(void)
 /* GEM As-Built READ ONLY (ISO 15765-2 / KWP2000, protocol notes in docs/): 10 87, then 21 01/02/03 on 0x726.
  * Never sends 3B (write), 11 (reset) or anything else. Started by 'G' over USB; refused unless the car is
  * standing with the handbrake on. The raw replies are logged and the first successful read is kept in NVS as a backup. */
-static volatile bool gem_busy;
-
 static bool gem_send(const uint8_t *d, int len)
 {
     uint8_t b[8] = { 0 };
@@ -2119,8 +2124,8 @@ static void gem_task(void *arg)
 {
     const int mode = (int)(intptr_t)arg;        /* 0 'G' read only, 1 'W' enable lock-at-movement, 2 'E' ECUReset of the GEM */
     const bool write = mode == 1, reset = mode == 2;
-    if (!car_live || car.speed != 0 || !(car.lights & LIGHT_PB)) {
-        ESP_LOGW(TAG, "GEM read refused: need live CAN, speed 0 and the handbrake on");
+    if (demo_on || !car_live || car.speed != 0 || !(car.lights & LIGHT_PB)) {   /* demo data must never satisfy this check */
+        ESP_LOGW(TAG, "GEM request refused: need live CAN (no demo), speed 0 and the handbrake on");
         gem_busy = false;
         vTaskDelete(NULL);
     }
@@ -2292,6 +2297,7 @@ void app_main(void)
     ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0));   /* commands also arrive over the UART bridge (CP210x/CH340 boards) */
 
     settings_load();
+    cc1101_tpms_restore();                               /* last tyre readings: the sensors transmit only on a pressure change */
     backlight_init(0);
     lcd_init();
     dump_q = xQueueCreate(128, sizeof(dump_msg_t));
@@ -2346,7 +2352,10 @@ void app_main(void)
                 else if (line[0] == 'K') ble_link_forget();         /* forget the paired phone */
                 else if (line[0] == '+') cruise_adjust(cc_step);
                 else if (line[0] == '-') cruise_adjust(-cc_step);
-                else if ((line[0] == 'G' || line[0] == 'W' || line[0] == 'E') && !gem_busy && !svc_on) { gem_busy = true; xTaskCreate(gem_task, "gem", 5120, (void *)(intptr_t)(line[0] == 'W' ? 1 : line[0] == 'E' ? 2 : 0), 4, NULL); }
+                else if ((line[0] == 'G' || line[0] == 'W' || line[0] == 'E') && !gem_busy && !svc_on) {
+                    gem_busy = true;
+                    if (xTaskCreate(gem_task, "gem", 5120, (void *)(intptr_t)(line[0] == 'W' ? 1 : line[0] == 'E' ? 2 : 0), 4, NULL) != pdPASS) gem_busy = false;
+                }
                 else if (line[0] == 'X' && svc_on) {              /* test in SERVICE: read-only DTC request 18 00 FF 00 to the usual modules, answers show in the 'D' dump */
                     static const uint16_t ids[] = { 0x726, 0x727, 0x760, 0x730, 0x737, 0x720 };
                     const uint8_t rq[8] = { 0x04, 0x18, 0x00, 0xFF, 0x00, 0, 0, 0 };
@@ -2381,7 +2390,7 @@ void app_main(void)
             else if (screen == SCR_SERVICE) {                              /* turn: HS-CAN <-> MS-CAN, only while nobody is connected */
                 if (svc_on && !service_client() && hs_ok) { const int nb = svc_bus == 2 ? 0 : svc_bus == 0 ? 1 : 2; svc_bus_close(); svc_bus_open(nb); }
             }
-            else if (screen == SCR_DTC) dtc_top = clampi(dtc_top + steps, 0, dtc_n > 5 ? dtc_n - 5 : 0);
+            else if (screen == SCR_DTC) dtc_top = clampi(dtc_top + steps, 0, dtc_n > DTC_ROWS ? dtc_n - DTC_ROWS : 0);
             else if (btn_prev && cc_active) cruise_adjust(cc_step * steps);   /* held + turn: set speed */
             else screen = screen_turn(screen, steps);
         }
@@ -2417,7 +2426,9 @@ void app_main(void)
         btn_prev = pressed;
         if ((dtc_state == DTC_REQ || dtc_state == DTC_WAIT) && now - dtc_t_start > pdMS_TO_TICKS(4000)) dtc_state = DTC_FAIL;   /* HS-CAN missing or silent */
 
-        car_live = can_seen && (now - last_can) < pdMS_TO_TICKS(STALE_MS);
+        cc1101_tpms_save_step();
+        const TickType_t can_t = last_can;               /* read before the clock: the rx ISR may move it past `now` and the difference would wrap */
+        car_live = can_seen && (xTaskGetTickCount() - can_t) < pdMS_TO_TICKS(STALE_MS);
         if (demo_on) car_live = true;
         if (svc_on) {
             static TickType_t moving_since;

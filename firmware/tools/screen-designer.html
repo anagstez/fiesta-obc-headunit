@@ -489,7 +489,8 @@ function exportH() {
  *               entered by the 5 s hold). SCREENS[0] must be the DRIVE screen (door popup, cruise and the
  *               menu EXIT work with it).
  *  - A SK_GRID screen is cols x rows cells (cols * rows <= 6) filled from item[] left to right, top to bottom.
- *    max_scale = biggest font scale (1..4, 0 = 3); a value that does not fit its cell is shrunk automatically.
+ *    rows = 4: rows of 1, 2, 2 and 1 cells to fit the round display (cols is ignored).
+ *    max_scale = biggest font scale (1..4, 0 = 3); it is used as is, so check that the widest value fits.
  *  - PARAMS[]   per parameter: the label printed above the value (incl. unit) and warning thresholds.
  *    Thresholds are in the parameter's own raw unit (see the comment on each enum value); the value turns
  *    AMBER outside warn_lo..warn_hi and RED outside alarm_lo..alarm_hi. NO_LO / NO_HI switch a limit off.
